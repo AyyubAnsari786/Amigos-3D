@@ -50,8 +50,10 @@ export function ConfirmationPage({ order, config, onNavigate }: ConfirmationPage
           <Mail className="mt-0.5 h-4 w-4 shrink-0 text-[#a78bfa]" />
           <span>
             {order.emailStatus === 'sent'
-              ? 'An automatic order summary email has been delivered to the studio admin.'
-              : 'Your order is saved in our admin dashboard. For instant confirmation, tap the WhatsApp button below to share your Order ID.'}
+              ? order.customerEmailStatus === 'sent' && order.customerEmail
+                ? `Order notification delivered to our studio and confirmation sent to ${order.customerEmail}.`
+                : 'An automatic order summary email has been delivered to the studio admin.'
+              : 'Your order is safely saved in our admin dashboard. For instant confirmation, tap WhatsApp below to share your Order ID.'}
           </span>
         </div>
 

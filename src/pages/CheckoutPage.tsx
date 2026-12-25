@@ -13,6 +13,7 @@ interface CheckoutPageProps {
 
 export function CheckoutPage({ items, config, onBack, onOrderConfirmed }: CheckoutPageProps) {
   const [customerName, setCustomerName] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
   const [mobile, setMobile] = useState('');
   const [whatsapp, setWhatsapp] = useState('');
   const [address, setAddress] = useState('');
@@ -37,6 +38,7 @@ export function CheckoutPage({ items, config, onBack, onOrderConfirmed }: Checko
     }
 
     const cleanName = customerName.trim();
+    const cleanEmail = customerEmail.trim().toLowerCase();
     const cleanMobile = mobile.trim();
     const cleanAddress = address.trim();
     const cleanCity = city.trim();
@@ -44,6 +46,9 @@ export function CheckoutPage({ items, config, onBack, onOrderConfirmed }: Checko
     const cleanPin = pinCode.trim();
 
     if (cleanName.length < 2) return setError('Please enter your full name.');
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return setError('Please enter a valid email address or leave it blank.');
+    }
     if (cleanMobile.replace(/[^0-9]/g, '').length < 7) {
       return setError('Please enter a valid mobile number.');
     }
@@ -67,6 +72,7 @@ export function CheckoutPage({ items, config, onBack, onOrderConfirmed }: Checko
 
       const result = await submitOrderToDatabase({
         customerName: cleanName,
+        customerEmail: cleanEmail || undefined,
         mobile: cleanMobile,
         whatsapp: whatsapp.trim() || undefined,
         address: cleanAddress,
@@ -84,10 +90,12 @@ export function CheckoutPage({ items, config, onBack, onOrderConfirmed }: Checko
       onOrderConfirmed({
         orderNumber: result.orderNumber,
         customerName: cleanName,
+        customerEmail: cleanEmail || undefined,
         mobile: cleanMobile,
         totalAmount: internalSubtotal,
         currencySymbol: config.currencySymbol,
         emailStatus: result.emailStatus,
+        customerEmailStatus: result.customerEmailStatus,
         itemCount,
         city: cleanCity,
         items: [...items],
@@ -188,6 +196,21 @@ export function CheckoutPage({ items, config, onBack, onOrderConfirmed }: Checko
                 value={whatsapp}
                 onChange={(e) => setWhatsapp(e.target.value)}
                 placeholder="Same as mobile if blank"
+                className="mt-1.5 w-full rounded-lg border border-white/12 bg-[#0c0c13] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#d4af37]/60 focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="chk-email" className="block text-xs font-medium text-zinc-400">
+                Email Address (Optional — for order confirmation)
+              </label>
+              <input
+                id="chk-email"
+                type="email"
+                maxLength={160}
+                value={customerEmail}
+                onChange={(e) => setCustomerEmail(e.target.value)}
+                placeholder="you@example.com"
                 className="mt-1.5 w-full rounded-lg border border-white/12 bg-[#0c0c13] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#d4af37]/60 focus:outline-none"
               />
             </div>

@@ -6,7 +6,7 @@ import {
   verifyAdminRequest,
   type VercelLikeRequest,
   type VercelLikeResponse,
-} from './_shared';
+} from './_shared.js';
 
 export const config = {
   api: {
@@ -28,7 +28,12 @@ export default async function handler(req: VercelLikeRequest, res: VercelLikeRes
   try {
     const file = await parseMultipartFile(req);
     const rawBucket = req.query?.bucket;
-    const requestedBucket = typeof rawBucket === 'string' ? rawBucket.trim() : Array.isArray(rawBucket) ? rawBucket[0]?.trim() : undefined;
+    const requestedBucket =
+      typeof rawBucket === 'string'
+        ? rawBucket.trim()
+        : Array.isArray(rawBucket)
+          ? rawBucket[0]?.trim()
+          : undefined;
     const result = await uploadToSupabaseStorage(file, false, 'asset-', requestedBucket);
     sendJson(res, 201, result);
   } catch (err) {

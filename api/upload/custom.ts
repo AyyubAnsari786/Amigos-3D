@@ -7,7 +7,7 @@ import {
   uploadToSupabaseStorage,
   type VercelLikeRequest,
   type VercelLikeResponse,
-} from '../_shared';
+} from '../_shared.js';
 
 export const config = {
   api: {

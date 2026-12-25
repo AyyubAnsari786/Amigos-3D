@@ -10,7 +10,7 @@ import {
   setSecurityHeaders,
   type VercelLikeRequest,
   type VercelLikeResponse,
-} from '../_shared';
+} from '../_shared.js';
 
 const contactNotifySchema = z.object({
   name: z.string().min(2).max(120),
@@ -75,11 +75,13 @@ export default async function handler(req: VercelLikeRequest, res: VercelLikeRes
       `,
     });
     if (error) {
-      sendJson(res, 200, { emailSent: false, status: 'failed' });
+      console.error('[contact/notify] Resend error:', error.message || error);
+      sendJson(res, 200, { emailSent: false, status: 'failed', error: error.message });
       return;
     }
     sendJson(res, 200, { emailSent: true, status: 'sent' });
-  } catch {
+  } catch (err) {
+    console.error('[contact/notify] Unexpected error:', err instanceof Error ? err.message : err);
     sendJson(res, 200, { emailSent: false, status: 'failed' });
   }
 }

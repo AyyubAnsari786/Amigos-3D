@@ -31,6 +31,7 @@ import {
   Home,
   ExternalLink,
   Menu,
+  RefreshCw,
 } from 'lucide-react';
 import {
   AUTHORIZED_ADMIN_EMAIL,
@@ -61,6 +62,7 @@ import {
   fetchOrderItems,
   fetchPrinters,
   fetchProducts,
+  retryOrderEmail,
   savePrinter,
   saveProduct,
   saveSiteConfig,
@@ -211,6 +213,13 @@ function stockBadgeClass(status: string): string {
   return 'border-rose-500/30 bg-rose-500/10 text-rose-300';
 }
 
+function emailStatusBadgeClass(status: string): string {
+  if (status === 'sent') return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300';
+  if (status === 'failed') return 'border-rose-500/30 bg-rose-500/10 text-rose-300';
+  if (status === 'unconfigured') return 'border-amber-500/30 bg-amber-500/10 text-amber-300';
+  return 'border-zinc-500/30 bg-zinc-500/10 text-zinc-300';
+}
+
 function formatFileSize(bytes: number): string {
   if (!bytes) return '—';
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
@@ -246,6 +255,7 @@ export function AdminDashboardPage({
   const [mediaItems, setMediaItems] = useState<ProductMediaRecord[]>([]);
   const [loadingAdminData, setLoadingAdminData] = useState(false);
   const [emailConfigured, setEmailConfigured] = useState<boolean | null>(null);
+  const [emailSenderConfigured, setEmailSenderConfigured] = useState<boolean | null>(null);
 
   // Products filters & modal
   const [productSearch, setProductSearch] = useState('');
@@ -287,6 +297,7 @@ export function AdminDashboardPage({
   const [orderStatusDraft, setOrderStatusDraft] = useState<OrderStatus>('Pending Confirmation');
   const [savingOrderUpdate, setSavingOrderUpdate] = useState(false);
   const [loadingOrderItems, setLoadingOrderItems] = useState(false);
+  const [retryingEmailOrderNumber, setRetryingEmailOrderNumber] = useState<string | null>(null);
 
   // Settings form
   const [settingsForm, setSettingsForm] = useState<SiteConfig>(config);
@@ -312,8 +323,14 @@ export function AdminDashboardPage({
         if (!r.ok || !ct.includes('application/json')) return null;
         return r.json();
       })
-      .then((d) => setEmailConfigured(d ? Boolean(d.emailConfigured) : null))
-      .catch(() => setEmailConfigured(null));
+      .then((d) => {
+        setEmailConfigured(d ? Boolean(d.emailConfigured) : null);
+        setEmailSenderConfigured(d ? Boolean(d.emailSenderConfigured) : null);
+      })
+      .catch(() => {
+        setEmailConfigured(null);
+        setEmailSenderConfigured(null);
+      });
   }, []);
 
   // Verify Google OAuth account strictly matches amigos3dworld@gmail.com + RLS admins table
@@ -917,6 +934,41 @@ export function AdminDashboardPage({
     }
   };
 
+  const handleRetryOrderEmail = async (orderNumber: string) => {
+    setRetryingEmailOrderNumber(orderNumber);
+    setNotice(null);
+    try {
+      const res = await retryOrderEmail(orderNumber);
+      await loadAdminRecords();
+      if (selectedOrder?.orderNumber === orderNumber) {
+        setSelectedOrder((prev) =>
+          prev
+            ? {
+                ...prev,
+                emailStatus: res.status,
+                emailError: res.emailSent ? '' : res.error || prev.emailError,
+              }
+            : null,
+        );
+      }
+      if (res.emailSent) {
+        setNotice({ type: 'ok', text: `Order email for ${orderNumber} delivered to ${AUTHORIZED_ADMIN_EMAIL}.` });
+      } else {
+        setNotice({
+          type: 'err',
+          text: res.error || `Order email retry for ${orderNumber} did not complete (${res.status}).`,
+        });
+      }
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not retry order email.',
+      });
+    } finally {
+      setRetryingEmailOrderNumber(null);
+    }
+  };
+
   const handleDeleteOrder = async (order: OrderRecord) => {
     setConfirmState({
       title: 'Delete Order',
@@ -1229,9 +1281,20 @@ export function AdminDashboardPage({
                   <div>
                     <h2 className="text-sm font-semibold text-white">Order Email Notifications</h2>
                     <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                      {emailConfigured === true
-                        ? `Automatic order alerts are active and routed to ${AUTHORIZED_ADMIN_EMAIL}.`
-                        : `Configure RESEND_API_KEY in server/Vercel environment variables to automatically email every order to ${AUTHORIZED_ADMIN_EMAIL}.`}
+                      {emailConfigured === true ? (
+                        emailSenderConfigured === false ? (
+                          <>
+                            Resend API key is configured, but sender is still using sandbox{' '}
+                            <span className="font-mono text-amber-300">onboarding@resend.dev</span>. Verify your custom
+                            domain in Resend and set <span className="font-mono text-zinc-200">RESEND_FROM_EMAIL</span>{' '}
+                            to ensure reliable delivery to {AUTHORIZED_ADMIN_EMAIL} and customers.
+                          </>
+                        ) : (
+                          `Automatic order alerts are active and routed to ${AUTHORIZED_ADMIN_EMAIL}.`
+                        )
+                      ) : (
+                        `Configure RESEND_API_KEY and a verified RESEND_FROM_EMAIL in server/Vercel environment variables to automatically email every order to ${AUTHORIZED_ADMIN_EMAIL}.`
+                      )}
                     </p>
                   </div>
                 </div>
@@ -1892,7 +1955,7 @@ export function AdminDashboardPage({
                 {filteredOrders.length === 0 ? (
                   <p className="py-14 text-center text-xs text-zinc-400">No orders matching your filter.</p>
                 ) : (
-                  <table className="w-full min-w-[760px] text-left text-xs">
+                  <table className="w-full min-w-[860px] text-left text-xs">
                     <thead className="border-b border-white/10 bg-[#0b0b12] text-zinc-400">
                       <tr>
                         <th className="px-4 py-3 font-medium">Order ID</th>
@@ -1900,6 +1963,7 @@ export function AdminDashboardPage({
                         <th className="px-4 py-3 font-medium">Phone</th>
                         <th className="px-4 py-3 font-medium">City</th>
                         <th className="px-4 py-3 font-medium">Total</th>
+                        <th className="px-4 py-3 font-medium">Email</th>
                         <th className="px-4 py-3 font-medium">Status</th>
                         <th className="px-4 py-3 font-medium text-right">Actions</th>
                       </tr>
@@ -1915,6 +1979,30 @@ export function AdminDashboardPage({
                             {order.totalAmount > 1
                               ? formatCurrency(order.totalAmount, config.currencySymbol)
                               : `${order.itemCount} item(s)`}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                title={order.emailError || `Email status: ${order.emailStatus}`}
+                                className={`inline-block rounded border px-2 py-0.5 text-[10px] font-medium capitalize ${emailStatusBadgeClass(order.emailStatus)}`}
+                              >
+                                {order.emailStatus}
+                              </span>
+                              {order.emailStatus !== 'sent' && (
+                                <button
+                                  type="button"
+                                  disabled={retryingEmailOrderNumber === order.orderNumber}
+                                  onClick={() => handleRetryOrderEmail(order.orderNumber)}
+                                  title="Retry order notification email"
+                                  aria-label={`Retry email for ${order.orderNumber}`}
+                                  className="rounded border border-white/12 p-1 text-zinc-400 hover:border-[#d4af37]/50 hover:text-[#f0d27a] disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`h-3 w-3 ${retryingEmailOrderNumber === order.orderNumber ? 'animate-spin' : ''}`}
+                                  />
+                                </button>
+                              )}
+                            </div>
                           </td>
                           <td className="px-4 py-3">
                             <select
@@ -2723,13 +2811,60 @@ export function AdminDashboardPage({
                 <span className="text-zinc-500">Mobile:</span> {selectedOrder.mobile}
                 {selectedOrder.whatsapp ? ` · WhatsApp: ${selectedOrder.whatsapp}` : ''}
               </p>
+              {selectedOrder.customerEmail && (
+                <p>
+                  <span className="text-zinc-500">Email:</span> {selectedOrder.customerEmail}
+                </p>
+              )}
               <p>
                 <span className="text-zinc-500">Address:</span> {selectedOrder.address}, {selectedOrder.city},{' '}
                 {selectedOrder.state} - {selectedOrder.pinCode}
               </p>
+              <p>
+                <span className="text-zinc-500">Payment:</span> {selectedOrder.paymentMethod || 'Studio Confirmation / COD'}
+                {selectedOrder.paymentStatus ? ` (${selectedOrder.paymentStatus})` : ''}
+              </p>
               {selectedOrder.orderNotes && (
                 <p className="rounded-lg border border-white/10 bg-[#0b0b12] p-2.5 text-zinc-200">
                   <span className="text-zinc-500">Customer Note:</span> {selectedOrder.orderNotes}
+                </p>
+              )}
+            </div>
+
+            <div className="mt-4 rounded-lg border border-white/10 bg-[#0b0b12] p-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Mail className="h-4 w-4 text-[#a78bfa]" />
+                  <span className="font-medium text-white">Admin Email:</span>
+                  <span
+                    className={`rounded border px-2 py-0.5 text-[10px] font-medium capitalize ${emailStatusBadgeClass(selectedOrder.emailStatus)}`}
+                  >
+                    {selectedOrder.emailStatus}
+                  </span>
+                  {selectedOrder.emailAttempts ? (
+                    <span className="text-zinc-400">({selectedOrder.emailAttempts} attempt{selectedOrder.emailAttempts === 1 ? '' : 's'})</span>
+                  ) : null}
+                  {selectedOrder.customerEmailStatus && selectedOrder.customerEmailStatus !== 'skipped' && (
+                    <span className="text-zinc-400">
+                      · Customer: <span className="capitalize text-zinc-200">{selectedOrder.customerEmailStatus}</span>
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={retryingEmailOrderNumber === selectedOrder.orderNumber}
+                  onClick={() => handleRetryOrderEmail(selectedOrder.orderNumber)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#d4af37]/40 bg-[#d4af37]/10 px-2.5 py-1 text-[11px] font-medium text-[#f0d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${retryingEmailOrderNumber === selectedOrder.orderNumber ? 'animate-spin' : ''}`}
+                  />
+                  <span>{retryingEmailOrderNumber === selectedOrder.orderNumber ? 'Sending…' : 'Retry Email'}</span>
+                </button>
+              </div>
+              {selectedOrder.emailError && (
+                <p className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  {selectedOrder.emailError}
                 </p>
               )}
             </div>

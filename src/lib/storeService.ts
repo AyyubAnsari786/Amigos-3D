@@ -215,6 +215,7 @@ function mapOrder(row: Record<string, unknown>): OrderRecord {
     id: String(row.id),
     orderNumber: String(row.order_number),
     customerName: String(row.customer_name),
+    customerEmail: String(row.customer_email ?? ''),
     mobile: String(row.mobile),
     whatsapp: String(row.whatsapp ?? ''),
     address: String(row.address),
@@ -223,6 +224,8 @@ function mapOrder(row: Record<string, unknown>): OrderRecord {
     pinCode: String(row.pin_code),
     orderNotes: String(row.order_notes ?? ''),
     internalNotes: String(row.internal_notes ?? ''),
+    paymentMethod: String(row.payment_method ?? 'Studio Confirmation / COD'),
+    paymentStatus: String(row.payment_status ?? 'Pending'),
     inventoryDeducted: Boolean(row.inventory_deducted),
     subtotal: Number(row.subtotal ?? 0),
     shippingFee: Number(row.shipping_fee ?? 0),
@@ -230,6 +233,11 @@ function mapOrder(row: Record<string, unknown>): OrderRecord {
     itemCount: Number(row.item_count ?? 1),
     status: (row.status as OrderStatus) || 'Pending Confirmation',
     emailStatus: (row.email_status as EmailStatus) || 'pending',
+    emailError: String(row.email_error ?? ''),
+    emailAttempts: Number(row.email_attempts ?? 0),
+    emailSentAt: row.email_sent_at ? String(row.email_sent_at) : undefined,
+    resendMessageId: row.resend_message_id ? String(row.resend_message_id) : undefined,
+    customerEmailStatus: (row.customer_email_status as OrderRecord['customerEmailStatus']) || 'skipped',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -634,6 +642,7 @@ export function generateOrderNumber(): string {
 
 export async function submitOrderToDatabase(input: {
   customerName: string;
+  customerEmail?: string;
   mobile: string;
   whatsapp?: string;
   address: string;
@@ -646,15 +655,23 @@ export async function submitOrderToDatabase(input: {
   shippingFee: number;
   totalAmount: number;
   currencySymbol: string;
-}): Promise<{ orderId: string; orderNumber: string; emailStatus: EmailStatus; emailMessage?: string }> {
+}): Promise<{
+  orderId: string;
+  orderNumber: string;
+  emailStatus: EmailStatus;
+  customerEmailStatus: 'skipped' | 'pending' | 'sent' | 'failed' | 'unconfigured';
+  emailMessage?: string;
+}> {
   const orderId = `ord-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const orderNumber = generateOrderNumber();
+  const cleanEmail = (input.customerEmail || '').trim().toLowerCase().slice(0, 160);
 
   if (supabase) {
     const orderPayload = {
       id: orderId,
       order_number: orderNumber,
       customer_name: input.customerName.trim().slice(0, 120),
+      customer_email: cleanEmail,
       mobile: input.mobile.trim().slice(0, 24),
       whatsapp: (input.whatsapp || '').trim().slice(0, 24),
       address: input.address.trim().slice(0, 400),
@@ -662,6 +679,8 @@ export async function submitOrderToDatabase(input: {
       state: input.state.trim().slice(0, 80),
       pin_code: input.pinCode.trim().slice(0, 12),
       order_notes: (input.orderNotes || '').trim().slice(0, 1000),
+      payment_method: 'Studio Confirmation / COD',
+      payment_status: 'Pending',
       subtotal: Math.max(1, Number(input.subtotal) || 1),
       shipping_fee: Math.max(0, Number(input.shippingFee) || 0),
       total_amount: Math.max(1, Number(input.totalAmount) || 1),
@@ -691,14 +710,19 @@ export async function submitOrderToDatabase(input: {
   }
 
   let emailStatus: EmailStatus = 'unconfigured';
+  let customerEmailStatus: 'skipped' | 'pending' | 'sent' | 'failed' | 'unconfigured' = cleanEmail
+    ? 'pending'
+    : 'skipped';
   let emailMessage: string | undefined;
   try {
     const resp = await fetch('/api/orders/notify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        orderId,
         orderNumber,
         customerName: input.customerName.trim(),
+        customerEmail: cleanEmail || undefined,
         mobile: input.mobile.trim(),
         whatsapp: (input.whatsapp || '').trim() || undefined,
         address: input.address.trim(),
@@ -706,9 +730,17 @@ export async function submitOrderToDatabase(input: {
         state: input.state.trim(),
         pinCode: input.pinCode.trim(),
         orderNotes: (input.orderNotes || '').trim() || undefined,
+        paymentMethod: 'Studio Confirmation / COD',
+        paymentStatus: 'Pending',
+        orderStatus: 'Pending Confirmation',
+        subtotal: input.subtotal,
+        shippingFee: input.shippingFee,
+        totalAmount: input.totalAmount,
+        createdAt: new Date().toISOString(),
         items: input.items.map((item) => ({
           productName: item.productName,
           quantity: item.quantity,
+          imageUrl: item.imageUrl || undefined,
           unitPrice: item.unitPrice > 1 ? item.unitPrice : undefined,
           lineTotal: item.unitPrice > 1 ? item.unitPrice * item.quantity : undefined,
           selectedSize: item.selectedSize,
@@ -722,27 +754,64 @@ export async function submitOrderToDatabase(input: {
     const parsed = await safeReadJson<{
       emailSent?: boolean;
       status?: string;
+      customerEmailStatus?: 'skipped' | 'pending' | 'sent' | 'failed' | 'unconfigured';
       message?: string;
       error?: string;
     }>(resp, 'Unable to read email notification response.');
     if (!parsed.ok || !parsed.data) {
       emailStatus = 'failed';
+      customerEmailStatus = cleanEmail ? 'failed' : 'skipped';
       emailMessage = parsed.rawError || 'Order saved, but the email notification endpoint could not be reached.';
     } else if (parsed.data.emailSent) {
       emailStatus = 'sent';
+      customerEmailStatus = parsed.data.customerEmailStatus || (cleanEmail ? 'sent' : 'skipped');
     } else if (parsed.data.status === 'unconfigured') {
       emailStatus = 'unconfigured';
+      customerEmailStatus = cleanEmail ? 'unconfigured' : 'skipped';
       emailMessage = parsed.data.message;
     } else {
       emailStatus = 'failed';
+      customerEmailStatus = parsed.data.customerEmailStatus || (cleanEmail ? 'failed' : 'skipped');
       emailMessage = parsed.data.error || parsed.data.message;
     }
   } catch {
     emailStatus = 'failed';
+    customerEmailStatus = cleanEmail ? 'failed' : 'skipped';
     emailMessage = 'Order saved, but the email notification request could not be completed.';
   }
 
-  return { orderId, orderNumber, emailStatus, emailMessage };
+  return { orderId, orderNumber, emailStatus, customerEmailStatus, emailMessage };
+}
+
+export async function retryOrderEmail(orderNumber: string): Promise<{
+  emailSent: boolean;
+  status: 'sent' | 'failed' | 'unconfigured';
+  error?: string;
+  message?: string;
+}> {
+  const resp = await authFetch('/api/orders/retry-email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orderNumber }),
+  });
+  const parsed = await safeReadJson<{
+    emailSent?: boolean;
+    status?: 'sent' | 'failed' | 'unconfigured';
+    error?: string;
+    message?: string;
+  }>(resp, 'Unable to read retry response.');
+  if (!parsed.ok || !parsed.data) {
+    throw new Error(parsed.rawError || 'Failed to retry email notification.');
+  }
+  if (!resp.ok) {
+    throw new Error(parsed.data.error || 'Failed to retry email notification.');
+  }
+  return {
+    emailSent: Boolean(parsed.data.emailSent),
+    status: parsed.data.status || (parsed.data.emailSent ? 'sent' : 'failed'),
+    error: parsed.data.error,
+    message: parsed.data.message,
+  };
 }
 
 export async function fetchAllOrders(): Promise<OrderRecord[]> {

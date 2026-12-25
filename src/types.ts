@@ -164,6 +164,7 @@ export interface OrderRecord {
   id: string;
   orderNumber: string;
   customerName: string;
+  customerEmail?: string;
   mobile: string;
   whatsapp?: string;
   address: string;
@@ -172,6 +173,8 @@ export interface OrderRecord {
   pinCode: string;
   orderNotes?: string;
   internalNotes?: string;
+  paymentMethod?: string;
+  paymentStatus?: string;
   inventoryDeducted?: boolean;
   subtotal: number;
   shippingFee: number;
@@ -179,6 +182,11 @@ export interface OrderRecord {
   itemCount: number;
   status: OrderStatus;
   emailStatus: EmailStatus;
+  emailError?: string;
+  emailAttempts?: number;
+  emailSentAt?: string;
+  resendMessageId?: string;
+  customerEmailStatus?: 'skipped' | 'pending' | 'sent' | 'failed' | 'unconfigured';
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -243,10 +251,12 @@ export type PageRoute =
 export interface ConfirmedOrderSummary {
   orderNumber: string;
   customerName: string;
+  customerEmail?: string;
   mobile: string;
   totalAmount: number;
   currencySymbol: string;
   emailStatus: EmailStatus;
+  customerEmailStatus?: 'skipped' | 'pending' | 'sent' | 'failed' | 'unconfigured';
   itemCount: number;
   city: string;
   items: CartItem[];

@@ -86,9 +86,9 @@ BEGIN
         avatar_url = coalesce(EXCLUDED.avatar_url, public.profiles.avatar_url),
         updated_at = now();
 
-  -- Bootstrap verified initial studio owners into admins table
+  -- Bootstrap verified studio owner into admins table
   IF NEW.email_confirmed_at IS NOT NULL
-     AND lower(coalesce(NEW.email, '')) IN ('iamayyubansari@gmail.com', 'amigos3dworld@gmail.com') THEN
+     AND lower(coalesce(NEW.email, '')) = 'amigos3dworld@gmail.com' THEN
     INSERT INTO public.admins (user_id, email, display_name, role)
     VALUES (
       NEW.id,
