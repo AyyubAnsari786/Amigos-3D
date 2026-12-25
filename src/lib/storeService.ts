@@ -1,47 +1,204 @@
 import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  addDoc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  query,
-  where,
-  orderBy,
-  limit,
-  serverTimestamp,
-  writeBatch,
-} from 'firebase/firestore';
-import {
-  db,
+  supabase,
+  requireSupabase,
   authFetch,
-  handleFirestoreError,
-  OperationType,
   slugify,
-} from './firebase';
+  PRODUCT_ASSETS_BUCKET,
+} from './supabase';
 import { DEFAULT_CATEGORIES, DEFAULT_PRODUCTS, DEFAULT_SITE_CONFIG } from '../data/catalog';
 import type {
   CartItem,
   CategoryRecord,
   EmailStatus,
   InquiryRecord,
+  ModelFormat,
   OrderItemRecord,
   OrderRecord,
   OrderStatus,
+  ProceduralSculptureType,
   ProductRecord,
   SiteConfig,
 } from '../types';
 
-export async function fetchSiteConfig(): Promise<SiteConfig> {
-  const path = 'siteConfig/store';
-  try {
-    const snap = await getDoc(doc(db, 'siteConfig', 'store'));
-    if (snap.exists()) {
-      return { ...DEFAULT_SITE_CONFIG, ...(snap.data() as Partial<SiteConfig>) };
+const LEGACY_PLACEHOLDER_EMAILS = new Set(['studio@amigos3d.com']);
+const LEGACY_PLACEHOLDER_ADDRESS_PREFIX = 'Studio 14, Artisan Craft District, Mumbai';
+
+async function safeReadJson<T extends Record<string, unknown>>(
+  resp: Response,
+  fallbackError: string,
+): Promise<{ ok: boolean; data: T | null; rawError?: string }> {
+  const contentType = resp.headers.get('content-type') || '';
+  const text = await resp.text();
+  if (contentType.includes('application/json') || text.trim().startsWith('{')) {
+    try {
+      return { ok: true, data: JSON.parse(text) as T };
+    } catch {
+      return { ok: false, data: null, rawError: fallbackError };
     }
-    return DEFAULT_SITE_CONFIG;
+  }
+  if (resp.status === 404) {
+    return {
+      ok: false,
+      data: null,
+      rawError:
+        'Backend API endpoint not found (404). Make sure serverless API routes are deployed and configured on your host.',
+    };
+  }
+  return {
+    ok: false,
+    data: null,
+    rawError: text.trim().slice(0, 140) || fallbackError,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// Row mappers (PostgreSQL snake_case <-> TypeScript camelCase)
+// ----------------------------------------------------------------------------
+function mapSiteConfig(row: Record<string, unknown>): SiteConfig {
+  const merged: SiteConfig = {
+    ...DEFAULT_SITE_CONFIG,
+    announcementText: String(row.announcement_text ?? DEFAULT_SITE_CONFIG.announcementText),
+    heroHeadline: String(row.hero_headline ?? DEFAULT_SITE_CONFIG.heroHeadline),
+    heroSubtitle: String(row.hero_subtitle ?? DEFAULT_SITE_CONFIG.heroSubtitle),
+    businessPhone: String(row.business_phone ?? DEFAULT_SITE_CONFIG.businessPhone),
+    whatsappNumber: String(row.whatsapp_number ?? DEFAULT_SITE_CONFIG.whatsappNumber),
+    businessEmail: String(row.business_email ?? DEFAULT_SITE_CONFIG.businessEmail),
+    businessAddress: String(row.business_address ?? DEFAULT_SITE_CONFIG.businessAddress),
+    mapEmbedUrl: String(row.map_embed_url ?? ''),
+    instagramUrl: String(row.instagram_url ?? DEFAULT_SITE_CONFIG.instagramUrl),
+    youtubeUrl: String(row.youtube_url ?? ''),
+    facebookUrl: String(row.facebook_url ?? ''),
+    freeShippingThreshold: Number(row.free_shipping_threshold ?? 0),
+    flatShippingFee: Number(row.flat_shipping_fee ?? 0),
+    currencySymbol: String(row.currency_symbol ?? '₹'),
+    updatedAt: row.updated_at,
+  };
+  if (!merged.businessEmail || LEGACY_PLACEHOLDER_EMAILS.has(merged.businessEmail.trim().toLowerCase())) {
+    merged.businessEmail = DEFAULT_SITE_CONFIG.businessEmail;
+  }
+  if (!merged.businessAddress || merged.businessAddress.startsWith(LEGACY_PLACEHOLDER_ADDRESS_PREFIX)) {
+    merged.businessAddress = DEFAULT_SITE_CONFIG.businessAddress;
+  }
+  if (!merged.instagramUrl || !merged.instagramUrl.trim()) {
+    merged.instagramUrl = DEFAULT_SITE_CONFIG.instagramUrl;
+  }
+  return merged;
+}
+
+function mapCategory(row: Record<string, unknown>): CategoryRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    slug: String(row.slug),
+    description: String(row.description ?? ''),
+    imageUrl: String(row.image_url ?? ''),
+    sortOrder: Number(row.sort_order ?? 0),
+    isActive: Boolean(row.is_active),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapProduct(row: Record<string, unknown>): ProductRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    slug: String(row.slug),
+    categoryId: String(row.category_id ?? ''),
+    categoryName: String(row.category_name ?? ''),
+    description: String(row.description ?? ''),
+    price: Number(row.price ?? 0),
+    compareAtPrice: Number(row.compare_at_price ?? 0),
+    stock: Number(row.stock ?? 0),
+    inStock: Boolean(row.in_stock),
+    featured: Boolean(row.featured),
+    bestSeller: Boolean(row.best_seller),
+    newArrival: Boolean(row.new_arrival),
+    images: Array.isArray(row.images) ? (row.images as string[]) : [],
+    modelUrl: String(row.model_url ?? ''),
+    modelFormat: (row.model_format as ModelFormat) || 'procedural',
+    proceduralType: (row.procedural_type as ProceduralSculptureType) || 'lotus',
+    sizes: Array.isArray(row.sizes) ? (row.sizes as string[]) : [],
+    colors: Array.isArray(row.colors) ? (row.colors as string[]) : [],
+    materials: Array.isArray(row.materials) ? (row.materials as string[]) : [],
+    dimensions: String(row.dimensions ?? ''),
+    weightGrams: Number(row.weight_grams ?? 0),
+    leadTimeDays: String(row.lead_time_days ?? '4–6 business days'),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapOrder(row: Record<string, unknown>): OrderRecord {
+  return {
+    id: String(row.id),
+    orderNumber: String(row.order_number),
+    customerName: String(row.customer_name),
+    mobile: String(row.mobile),
+    whatsapp: String(row.whatsapp ?? ''),
+    address: String(row.address),
+    city: String(row.city),
+    state: String(row.state),
+    pinCode: String(row.pin_code),
+    orderNotes: String(row.order_notes ?? ''),
+    subtotal: Number(row.subtotal ?? 0),
+    shippingFee: Number(row.shipping_fee ?? 0),
+    totalAmount: Number(row.total_amount ?? 0),
+    itemCount: Number(row.item_count ?? 1),
+    status: (row.status as OrderStatus) || 'Pending',
+    emailStatus: (row.email_status as EmailStatus) || 'pending',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapOrderItem(row: Record<string, unknown>): OrderItemRecord {
+  return {
+    id: String(row.id),
+    orderId: String(row.order_id),
+    productId: String(row.product_id ?? ''),
+    productName: String(row.product_name),
+    imageUrl: String(row.image_url ?? ''),
+    unitPrice: Number(row.unit_price ?? 0),
+    quantity: Number(row.quantity ?? 1),
+    lineTotal: Number(row.line_total ?? 0),
+    selectedSize: String(row.selected_size ?? ''),
+    selectedColor: String(row.selected_color ?? ''),
+    selectedMaterial: String(row.selected_material ?? ''),
+    customizationNotes: String(row.customization_notes ?? ''),
+    referenceFileUrl: String(row.reference_file_url ?? ''),
+    createdAt: row.created_at,
+  };
+}
+
+function mapInquiry(row: Record<string, unknown>): InquiryRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    email: String(row.email),
+    phone: String(row.phone ?? ''),
+    subject: String(row.subject ?? ''),
+    message: String(row.message),
+    status: (row.status as 'New' | 'Replied' | 'Closed') || 'New',
+    createdAt: row.created_at,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// Store Configuration
+// ----------------------------------------------------------------------------
+export async function fetchSiteConfig(): Promise<SiteConfig> {
+  if (!supabase) return DEFAULT_SITE_CONFIG;
+  try {
+    const { data, error } = await supabase
+      .from('site_config')
+      .select('*')
+      .eq('id', 'store')
+      .maybeSingle();
+    if (error || !data) {
+      return DEFAULT_SITE_CONFIG;
+    }
+    return mapSiteConfig(data as Record<string, unknown>);
   } catch (err) {
     console.warn('Using default store config:', err instanceof Error ? err.message : err);
     return DEFAULT_SITE_CONFIG;
@@ -49,55 +206,59 @@ export async function fetchSiteConfig(): Promise<SiteConfig> {
 }
 
 export async function saveSiteConfig(config: SiteConfig): Promise<void> {
-  const path = 'siteConfig/store';
-  try {
-    const payload = {
-      announcementText: config.announcementText.trim().slice(0, 200),
-      heroHeadline: config.heroHeadline.trim().slice(0, 140),
-      heroSubtitle: config.heroSubtitle.trim().slice(0, 280),
-      businessPhone: config.businessPhone.trim().slice(0, 30),
-      whatsappNumber: config.whatsappNumber.replace(/[^0-9]/g, '').slice(0, 24),
-      businessEmail: config.businessEmail.trim().slice(0, 160),
-      businessAddress: config.businessAddress.trim().slice(0, 400),
-      mapEmbedUrl: (config.mapEmbedUrl || '').trim().slice(0, 800),
-      instagramUrl: (config.instagramUrl || '').trim().slice(0, 300),
-      youtubeUrl: (config.youtubeUrl || '').trim().slice(0, 300),
-      facebookUrl: (config.facebookUrl || '').trim().slice(0, 300),
-      freeShippingThreshold: Number(config.freeShippingThreshold) || 0,
-      flatShippingFee: Number(config.flatShippingFee) || 0,
-      currencySymbol: config.currencySymbol.trim().slice(0, 8) || '₹',
-      updatedAt: serverTimestamp(),
-    };
-    await setDoc(doc(db, 'siteConfig', 'store'), payload);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+  const client = requireSupabase();
+  const payload = {
+    id: 'store',
+    announcement_text: config.announcementText.trim().slice(0, 200),
+    hero_headline: config.heroHeadline.trim().slice(0, 140),
+    hero_subtitle: config.heroSubtitle.trim().slice(0, 280),
+    business_phone: config.businessPhone.trim().slice(0, 30),
+    whatsapp_number: config.whatsappNumber.replace(/[^0-9]/g, '').slice(0, 24),
+    business_email: config.businessEmail.trim().slice(0, 160),
+    business_address: config.businessAddress.trim().slice(0, 400),
+    map_embed_url: (config.mapEmbedUrl || '').trim().slice(0, 800),
+    instagram_url: (config.instagramUrl || '').trim().slice(0, 300),
+    youtube_url: (config.youtubeUrl || '').trim().slice(0, 300),
+    facebook_url: (config.facebookUrl || '').trim().slice(0, 300),
+    free_shipping_threshold: Number(config.freeShippingThreshold) || 0,
+    flat_shipping_fee: Number(config.flatShippingFee) || 0,
+    currency_symbol: config.currencySymbol.trim().slice(0, 8) || '₹',
+  };
+  const { error } = await client.from('site_config').upsert(payload, { onConflict: 'id' });
+  if (error) throw new Error(error.message);
 }
 
+// ----------------------------------------------------------------------------
+// Categories & Products
+// ----------------------------------------------------------------------------
 export async function fetchCategories(includeInactive = false): Promise<CategoryRecord[]> {
-  const path = 'categories';
+  if (!supabase) return [];
   try {
-    const q = includeInactive
-      ? query(collection(db, path), orderBy('sortOrder', 'asc'), limit(150))
-      : query(collection(db, path), where('isActive', '==', true), limit(150));
-    const snap = await getDocs(q);
-    const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CategoryRecord, 'id'>) }));
-    items.sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
-    return items;
+    let q = supabase.from('categories').select('*').order('sort_order', { ascending: true }).limit(150);
+    if (!includeInactive) {
+      q = q.eq('is_active', true);
+    }
+    const { data, error } = await q;
+    if (error || !data) return [];
+    return data.map((row) => mapCategory(row as Record<string, unknown>));
   } catch (err) {
-    console.warn('Could not load categories from Firestore:', err instanceof Error ? err.message : err);
+    console.warn('Could not load categories from Supabase:', err instanceof Error ? err.message : err);
     return [];
   }
 }
 
 export async function fetchProducts(): Promise<ProductRecord[]> {
-  const path = 'products';
+  if (!supabase) return [];
   try {
-    const q = query(collection(db, path), limit(250));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ProductRecord, 'id'>) }));
+    const { data, error } = await supabase
+      .from('products')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(250);
+    if (error || !data) return [];
+    return data.map((row) => mapProduct(row as Record<string, unknown>));
   } catch (err) {
-    console.warn('Could not load products from Firestore:', err instanceof Error ? err.message : err);
+    console.warn('Could not load products from Supabase:', err instanceof Error ? err.message : err);
     return [];
   }
 }
@@ -109,175 +270,154 @@ export async function createCategory(data: {
   sortOrder: number;
   isActive: boolean;
 }): Promise<string> {
-  const path = 'categories';
+  const client = requireSupabase();
   const cleanName = data.name.trim().slice(0, 80);
   const slug = slugify(cleanName) || `category-${Date.now()}`;
   const docId = `cat-${slug}-${Math.random().toString(36).slice(2, 6)}`.slice(0, 120);
-  try {
-    await setDoc(doc(db, path, docId), {
-      name: cleanName,
-      slug,
-      description: data.description.trim().slice(0, 400),
-      imageUrl: (data.imageUrl || '').trim().slice(0, 500),
-      sortOrder: Number(data.sortOrder) || 0,
-      isActive: Boolean(data.isActive),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return docId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `${path}/${docId}`);
-  }
+  const { error } = await client.from('categories').insert({
+    id: docId,
+    name: cleanName,
+    slug: `${slug}-${Math.random().toString(36).slice(2, 5)}`.slice(0, 90),
+    description: data.description.trim().slice(0, 400),
+    image_url: (data.imageUrl || '').trim().slice(0, 500),
+    sort_order: Number(data.sortOrder) || 0,
+    is_active: Boolean(data.isActive),
+  });
+  if (error) throw new Error(error.message);
+  return docId;
 }
 
 export async function updateCategory(
   id: string,
   data: Partial<Pick<CategoryRecord, 'name' | 'description' | 'imageUrl' | 'sortOrder' | 'isActive'>>,
 ): Promise<void> {
-  const path = `categories/${id}`;
-  try {
-    const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
-    if (data.name !== undefined) {
-      payload.name = data.name.trim().slice(0, 80);
-      payload.slug = slugify(data.name) || 'category';
-    }
-    if (data.description !== undefined) payload.description = data.description.trim().slice(0, 400);
-    if (data.imageUrl !== undefined) payload.imageUrl = data.imageUrl.trim().slice(0, 500);
-    if (data.sortOrder !== undefined) payload.sortOrder = Number(data.sortOrder) || 0;
-    if (data.isActive !== undefined) payload.isActive = Boolean(data.isActive);
-    await updateDoc(doc(db, 'categories', id), payload);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+  const client = requireSupabase();
+  const payload: Record<string, unknown> = {};
+  if (data.name !== undefined) {
+    payload.name = data.name.trim().slice(0, 80);
+    payload.slug = slugify(data.name) || 'category';
   }
+  if (data.description !== undefined) payload.description = data.description.trim().slice(0, 400);
+  if (data.imageUrl !== undefined) payload.image_url = data.imageUrl.trim().slice(0, 500);
+  if (data.sortOrder !== undefined) payload.sort_order = Number(data.sortOrder) || 0;
+  if (data.isActive !== undefined) payload.is_active = Boolean(data.isActive);
+  const { error } = await client.from('categories').update(payload).eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function deleteCategory(id: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, 'categories', id));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `categories/${id}`);
-  }
+  const client = requireSupabase();
+  const { error } = await client.from('categories').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function saveProduct(
   product: Omit<ProductRecord, 'id' | 'slug' | 'createdAt' | 'updatedAt' | 'isStarterPreview'>,
   existingId?: string,
 ): Promise<string> {
+  const client = requireSupabase();
   const cleanName = product.name.trim().slice(0, 140);
-  const slug = slugify(cleanName) || `product-${Date.now()}`;
-  const docId = existingId || `prod-${slug}-${Math.random().toString(36).slice(2, 6)}`.slice(0, 120);
+  const baseSlug = slugify(cleanName) || `product-${Date.now()}`;
+  const docId = existingId || `prod-${baseSlug}-${Math.random().toString(36).slice(2, 6)}`.slice(0, 120);
+  const slug = existingId ? baseSlug : `${baseSlug}-${Math.random().toString(36).slice(2, 5)}`.slice(0, 150);
 
   const commonFields = {
     name: cleanName,
     slug,
-    categoryId: product.categoryId.trim(),
-    categoryName: product.categoryName.trim().slice(0, 80),
+    category_id: product.categoryId.trim() || null,
+    category_name: product.categoryName.trim().slice(0, 80),
     description: product.description.trim().slice(0, 2500),
     price: Math.max(0, Number(product.price) || 0),
-    compareAtPrice: product.compareAtPrice ? Math.max(0, Number(product.compareAtPrice)) : 0,
+    compare_at_price: product.compareAtPrice ? Math.max(0, Number(product.compareAtPrice)) : 0,
     stock: Math.max(0, Math.floor(Number(product.stock) || 0)),
-    inStock: Boolean(product.inStock),
+    in_stock: Boolean(product.inStock),
     featured: Boolean(product.featured),
-    bestSeller: Boolean(product.bestSeller),
-    newArrival: Boolean(product.newArrival),
+    best_seller: Boolean(product.bestSeller),
+    new_arrival: Boolean(product.newArrival),
     images: product.images.filter(Boolean).slice(0, 8),
-    modelUrl: (product.modelUrl || '').trim().slice(0, 600),
-    modelFormat: product.modelFormat || 'procedural',
-    proceduralType: product.proceduralType || 'lotus',
+    model_url: (product.modelUrl || '').trim().slice(0, 600),
+    model_format: product.modelFormat || 'procedural',
+    procedural_type: product.proceduralType || 'lotus',
     sizes: product.sizes.filter(Boolean).slice(0, 8),
     colors: product.colors.filter(Boolean).slice(0, 10),
     materials: product.materials.filter(Boolean).slice(0, 8),
     dimensions: (product.dimensions || '').trim().slice(0, 120),
-    weightGrams: Number(product.weightGrams) || 0,
-    leadTimeDays: (product.leadTimeDays || '4–6 business days').trim().slice(0, 60),
-    updatedAt: serverTimestamp(),
+    weight_grams: Number(product.weightGrams) || 0,
+    lead_time_days: (product.leadTimeDays || '4–6 business days').trim().slice(0, 60),
   };
 
-  try {
-    if (existingId) {
-      await updateDoc(doc(db, 'products', existingId), commonFields);
-    } else {
-      await setDoc(doc(db, 'products', docId), {
-        ...commonFields,
-        createdAt: serverTimestamp(),
-      });
-    }
-    return docId;
-  } catch (err) {
-    handleFirestoreError(err, existingId ? OperationType.UPDATE : OperationType.CREATE, `products/${docId}`);
+  if (existingId) {
+    const { error } = await client.from('products').update(commonFields).eq('id', existingId);
+    if (error) throw new Error(error.message);
+  } else {
+    const { error } = await client.from('products').insert({ id: docId, ...commonFields });
+    if (error) throw new Error(error.message);
   }
+  return docId;
 }
 
 export async function deleteProduct(id: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, 'products', id));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `products/${id}`);
-  }
+  const client = requireSupabase();
+  const { error } = await client.from('products').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function seedStarterCatalog(): Promise<{ categoriesAdded: number; productsAdded: number }> {
-  try {
-    const batch = writeBatch(db);
-    let categoriesAdded = 0;
-    let productsAdded = 0;
+  const client = requireSupabase();
 
-    for (const cat of DEFAULT_CATEGORIES) {
-      batch.set(doc(db, 'categories', cat.id), {
-        name: cat.name,
-        slug: cat.slug,
-        description: cat.description,
-        imageUrl: cat.imageUrl || '',
-        sortOrder: cat.sortOrder,
-        isActive: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      categoriesAdded += 1;
-    }
+  const categoryRows = DEFAULT_CATEGORIES.map((cat) => ({
+    id: cat.id,
+    name: cat.name,
+    slug: cat.slug,
+    description: cat.description,
+    image_url: cat.imageUrl || '',
+    sort_order: cat.sortOrder,
+    is_active: true,
+  }));
 
-    for (const prod of DEFAULT_PRODUCTS) {
-      batch.set(doc(db, 'products', prod.id), {
-        name: prod.name,
-        slug: prod.slug,
-        categoryId: prod.categoryId,
-        categoryName: prod.categoryName,
-        description: prod.description,
-        price: prod.price,
-        compareAtPrice: prod.compareAtPrice || 0,
-        stock: prod.stock,
-        inStock: prod.inStock,
-        featured: prod.featured,
-        bestSeller: prod.bestSeller,
-        newArrival: prod.newArrival,
-        images: prod.images,
-        modelUrl: '',
-        modelFormat: prod.modelFormat,
-        proceduralType: prod.proceduralType || 'lotus',
-        sizes: prod.sizes,
-        colors: prod.colors,
-        materials: prod.materials,
-        dimensions: prod.dimensions || '',
-        weightGrams: prod.weightGrams || 0,
-        leadTimeDays: prod.leadTimeDays || '4–6 business days',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      productsAdded += 1;
-    }
+  const { error: catErr } = await client.from('categories').upsert(categoryRows, { onConflict: 'id' });
+  if (catErr) throw new Error(catErr.message);
 
-    batch.set(doc(db, 'siteConfig', 'store'), {
-      ...DEFAULT_SITE_CONFIG,
-      updatedAt: serverTimestamp(),
-    });
+  const productRows = DEFAULT_PRODUCTS.map((prod) => ({
+    id: prod.id,
+    name: prod.name,
+    slug: prod.slug,
+    category_id: prod.categoryId,
+    category_name: prod.categoryName,
+    description: prod.description,
+    price: prod.price,
+    compare_at_price: prod.compareAtPrice || 0,
+    stock: prod.stock,
+    in_stock: prod.inStock,
+    featured: prod.featured,
+    best_seller: prod.bestSeller,
+    new_arrival: prod.newArrival,
+    images: prod.images,
+    model_url: '',
+    model_format: prod.modelFormat,
+    procedural_type: prod.proceduralType || 'lotus',
+    sizes: prod.sizes,
+    colors: prod.colors,
+    materials: prod.materials,
+    dimensions: prod.dimensions || '',
+    weight_grams: prod.weightGrams || 0,
+    lead_time_days: prod.leadTimeDays || '4–6 business days',
+  }));
 
-    await batch.commit();
-    return { categoriesAdded, productsAdded };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'seedStarterCatalog');
-  }
+  const { error: prodErr } = await client.from('products').upsert(productRows, { onConflict: 'id' });
+  if (prodErr) throw new Error(prodErr.message);
+
+  await saveSiteConfig(DEFAULT_SITE_CONFIG);
+
+  return {
+    categoriesAdded: categoryRows.length,
+    productsAdded: productRows.length,
+  };
 }
 
+// ----------------------------------------------------------------------------
+// Orders (Transaction-safe RPC + Email Notification)
+// ----------------------------------------------------------------------------
 export function generateOrderNumber(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -304,57 +444,49 @@ export async function submitOrderToDatabase(input: {
 }): Promise<{ orderId: string; orderNumber: string; emailStatus: EmailStatus; emailMessage?: string }> {
   const orderId = `ord-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const orderNumber = generateOrderNumber();
-  const itemCount = input.items.reduce((sum, item) => sum + item.quantity, 0);
 
-  try {
-    const batch = writeBatch(db);
-    const orderRef = doc(db, 'orders', orderId);
-    batch.set(orderRef, {
-      orderNumber,
-      customerName: input.customerName.trim().slice(0, 120),
+  // Save atomically in PostgreSQL via create_order_with_items RPC when Supabase is configured
+  if (supabase) {
+    const orderPayload = {
+      id: orderId,
+      order_number: orderNumber,
+      customer_name: input.customerName.trim().slice(0, 120),
       mobile: input.mobile.trim().slice(0, 24),
       whatsapp: (input.whatsapp || '').trim().slice(0, 24),
       address: input.address.trim().slice(0, 400),
       city: input.city.trim().slice(0, 80),
       state: input.state.trim().slice(0, 80),
-      pinCode: input.pinCode.trim().slice(0, 12),
-      orderNotes: (input.orderNotes || '').trim().slice(0, 1000),
-      subtotal: Number(input.subtotal),
-      shippingFee: Number(input.shippingFee),
-      totalAmount: Number(input.totalAmount),
-      itemCount,
-      status: 'Pending' as OrderStatus,
-      emailStatus: 'pending' as EmailStatus,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+      pin_code: input.pinCode.trim().slice(0, 12),
+      order_notes: (input.orderNotes || '').trim().slice(0, 1000),
+      subtotal: Math.max(1, Number(input.subtotal) || 1),
+      shipping_fee: Math.max(0, Number(input.shippingFee) || 0),
+      total_amount: Math.max(1, Number(input.totalAmount) || 1),
+    };
 
-    input.items.forEach((item, index) => {
-      const itemId = `item-${index + 1}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
-      const itemRef = doc(db, 'orders', orderId, 'items', itemId);
-      batch.set(itemRef, {
-        orderId,
-        productId: item.productId.slice(0, 128),
-        productName: item.productName.slice(0, 160),
-        imageUrl: (item.imageUrl || '').slice(0, 600),
-        unitPrice: Number(item.unitPrice),
-        quantity: Number(item.quantity),
-        lineTotal: Number(item.unitPrice) * Number(item.quantity),
-        selectedSize: (item.selectedSize || '').slice(0, 60),
-        selectedColor: (item.selectedColor || '').slice(0, 60),
-        selectedMaterial: (item.selectedMaterial || '').slice(0, 80),
-        customizationNotes: (item.customizationNotes || '').slice(0, 600),
-        referenceFileUrl: (item.referenceFileUrl || '').slice(0, 600),
-        createdAt: serverTimestamp(),
-      });
-    });
+    const itemPayloads = input.items.map((item, index) => ({
+      id: `item-${index + 1}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
+      product_id: item.productId.slice(0, 128),
+      product_name: item.productName.slice(0, 160),
+      image_url: (item.imageUrl || '').slice(0, 600),
+      unit_price: Math.max(1, Number(item.unitPrice) || 1),
+      quantity: Number(item.quantity),
+      selected_size: (item.selectedSize || '').slice(0, 60),
+      selected_color: (item.selectedColor || '').slice(0, 60),
+      selected_material: (item.selectedMaterial || '').slice(0, 80),
+      customization_notes: (item.customizationNotes || '').slice(0, 600),
+      reference_file_url: (item.referenceFileUrl || '').slice(0, 600),
+    }));
 
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `orders/${orderId}`);
+    const { error } = await supabase.rpc('create_order_with_items', {
+      p_order: orderPayload,
+      p_items: itemPayloads,
+    });
+    if (error) {
+      throw new Error(error.message);
+    }
   }
 
-  // Trigger backend transactional email notification (non-fatal if email provider is not yet configured)
+  // Trigger backend transactional email notification to amigos3dworld@gmail.com
   let emailStatus: EmailStatus = 'unconfigured';
   let emailMessage: string | undefined;
   try {
@@ -371,15 +503,9 @@ export async function submitOrderToDatabase(input: {
         state: input.state.trim(),
         pinCode: input.pinCode.trim(),
         orderNotes: (input.orderNotes || '').trim() || undefined,
-        currencySymbol: input.currencySymbol,
-        subtotal: input.subtotal,
-        shippingFee: input.shippingFee,
-        totalAmount: input.totalAmount,
         items: input.items.map((item) => ({
           productName: item.productName,
           quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          lineTotal: item.unitPrice * item.quantity,
           selectedSize: item.selectedSize,
           selectedColor: item.selectedColor,
           selectedMaterial: item.selectedMaterial,
@@ -388,15 +514,23 @@ export async function submitOrderToDatabase(input: {
         })),
       }),
     });
-    const result = await resp.json();
-    if (result.emailSent) {
+    const parsed = await safeReadJson<{
+      emailSent?: boolean;
+      status?: string;
+      message?: string;
+      error?: string;
+    }>(resp, 'Unable to read email notification response.');
+    if (!parsed.ok || !parsed.data) {
+      emailStatus = 'failed';
+      emailMessage = parsed.rawError || 'Order saved, but the email notification endpoint could not be reached.';
+    } else if (parsed.data.emailSent) {
       emailStatus = 'sent';
-    } else if (result.status === 'unconfigured') {
+    } else if (parsed.data.status === 'unconfigured') {
       emailStatus = 'unconfigured';
-      emailMessage = result.message;
+      emailMessage = parsed.data.message;
     } else {
       emailStatus = 'failed';
-      emailMessage = result.error;
+      emailMessage = parsed.data.error || parsed.data.message;
     }
   } catch {
     emailStatus = 'failed';
@@ -407,44 +541,42 @@ export async function submitOrderToDatabase(input: {
 }
 
 export async function fetchAllOrders(): Promise<OrderRecord[]> {
-  try {
-    const q = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(200));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<OrderRecord, 'id'>) }));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'orders');
-  }
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('orders')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(200);
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => mapOrder(row as Record<string, unknown>));
 }
 
 export async function fetchOrderItems(orderId: string): Promise<OrderItemRecord[]> {
-  try {
-    const q = query(collection(db, 'orders', orderId, 'items'), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<OrderItemRecord, 'id'>) }));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, `orders/${orderId}/items`);
-  }
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('order_items')
+    .select('*')
+    .eq('order_id', orderId)
+    .limit(100);
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => mapOrderItem(row as Record<string, unknown>));
 }
 
 export async function updateOrderStatus(orderId: string, status: OrderStatus): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'orders', orderId), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `orders/${orderId}`);
-  }
+  const client = requireSupabase();
+  const { error } = await client.from('orders').update({ status }).eq('id', orderId);
+  if (error) throw new Error(error.message);
 }
 
 export async function deleteOrderRecord(orderId: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, 'orders', orderId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `orders/${orderId}`);
-  }
+  const client = requireSupabase();
+  const { error } = await client.from('orders').delete().eq('id', orderId);
+  if (error) throw new Error(error.message);
 }
 
+// ----------------------------------------------------------------------------
+// Contact Inquiries
+// ----------------------------------------------------------------------------
 export async function submitContactInquiry(input: {
   name: string;
   email: string;
@@ -453,18 +585,17 @@ export async function submitContactInquiry(input: {
   message: string;
 }): Promise<{ saved: boolean; emailSent: boolean }> {
   const inquiryId = `inq-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
-  try {
-    await setDoc(doc(db, 'inquiries', inquiryId), {
+  if (supabase) {
+    const { error } = await supabase.from('inquiries').insert({
+      id: inquiryId,
       name: input.name.trim().slice(0, 120),
       email: input.email.trim().slice(0, 160),
       phone: (input.phone || '').trim().slice(0, 24),
       subject: (input.subject || '').trim().slice(0, 160),
       message: input.message.trim().slice(0, 2000),
       status: 'New',
-      createdAt: serverTimestamp(),
     });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `inquiries/${inquiryId}`);
+    if (error) throw new Error(error.message);
   }
 
   let emailSent = false;
@@ -474,8 +605,8 @@ export async function submitContactInquiry(input: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
     });
-    const data = await resp.json();
-    emailSent = Boolean(data.emailSent);
+    const parsed = await safeReadJson<{ emailSent?: boolean }>(resp, 'Contact notification failed.');
+    emailSent = Boolean(parsed.ok && parsed.data?.emailSent);
   } catch {
     emailSent = false;
   }
@@ -484,50 +615,153 @@ export async function submitContactInquiry(input: {
 }
 
 export async function fetchAllInquiries(): Promise<InquiryRecord[]> {
-  try {
-    const q = query(collection(db, 'inquiries'), orderBy('createdAt', 'desc'), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<InquiryRecord, 'id'>) }));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'inquiries');
-  }
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('inquiries')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(100);
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => mapInquiry(row as Record<string, unknown>));
 }
 
 export async function updateInquiryStatus(id: string, status: 'New' | 'Replied' | 'Closed'): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'inquiries', id), { status });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `inquiries/${id}`);
+  const client = requireSupabase();
+  const { error } = await client.from('inquiries').update({ status }).eq('id', id);
+  if (error) throw new Error(error.message);
+}
+
+// ----------------------------------------------------------------------------
+// Supabase Storage Uploads (Admin direct public bucket + Server-validated fallback)
+// ----------------------------------------------------------------------------
+const ALLOWED_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'glb', 'gltf', 'stl']);
+
+function validateClientFile(file: File): string {
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  if (!ALLOWED_EXTS.has(ext)) {
+    throw new Error('Unsupported file type. Allowed: JPG, PNG, WEBP, GLB, GLTF, STL.');
   }
+  const isImage = ext === 'jpg' || ext === 'jpeg' || ext === 'png' || ext === 'webp';
+  const maxBytes = isImage ? 5 * 1024 * 1024 : 25 * 1024 * 1024;
+  if (file.size > maxBytes) {
+    throw new Error(isImage ? 'Images must be 5 MB or smaller.' : '3D model files must be 25 MB or smaller.');
+  }
+  return ext;
 }
 
 export async function uploadAdminAsset(file: File): Promise<{ url: string; format: string; size: number }> {
+  const ext = validateClientFile(file);
+
+  // Prefer direct Supabase Storage public bucket for verified admins (RLS-protected)
+  if (supabase) {
+    const objectPath = `catalog/${crypto.randomUUID()}.${ext}`;
+    const contentType =
+      file.type ||
+      (ext === 'glb'
+        ? 'model/gltf-binary'
+        : ext === 'gltf'
+          ? 'model/gltf+json'
+          : ext === 'stl'
+            ? 'application/octet-stream'
+            : `image/${ext === 'jpg' ? 'jpeg' : ext}`);
+
+    const { error: uploadErr } = await supabase.storage
+      .from(PRODUCT_ASSETS_BUCKET)
+      .upload(objectPath, file, {
+        cacheControl: '86400',
+        contentType,
+        upsert: false,
+      });
+
+    if (!uploadErr) {
+      const { data: pubData } = supabase.storage.from(PRODUCT_ASSETS_BUCKET).getPublicUrl(objectPath);
+      if (pubData?.publicUrl) {
+        return { url: pubData.publicUrl, format: ext, size: file.size };
+      }
+    }
+  }
+
+  // Fallback to secure authenticated backend upload endpoint
   const form = new FormData();
   form.append('file', file);
   const resp = await authFetch('/api/upload', {
     method: 'POST',
     body: form,
   });
-  const data = await resp.json();
-  if (!resp.ok) {
-    throw new Error(data.error || 'Upload failed.');
+  const parsed = await safeReadJson<{ url?: string; format?: string; size?: number; error?: string }>(
+    resp,
+    'Upload failed. Please try again.',
+  );
+  if (!parsed.ok || !parsed.data) {
+    throw new Error(parsed.rawError || 'Upload failed.');
   }
-  return data;
+  if (!resp.ok || !parsed.data.url) {
+    throw new Error(parsed.data.error || 'Upload failed.');
+  }
+  return {
+    url: parsed.data.url,
+    format: parsed.data.format || ext,
+    size: parsed.data.size || file.size,
+  };
+}
+
+export async function deleteAdminAsset(objectPath: string): Promise<void> {
+  const client = requireSupabase();
+  const { error } = await client.storage.from(PRODUCT_ASSETS_BUCKET).remove([objectPath]);
+  if (error) throw new Error(error.message);
 }
 
 export async function uploadCustomerReference(file: File): Promise<{ url: string; format: string; size: number }> {
+  const ext = validateClientFile(file);
   const form = new FormData();
   form.append('file', file);
   const resp = await fetch('/api/upload/custom', {
     method: 'POST',
     body: form,
   });
-  const data = await resp.json();
-  if (!resp.ok) {
-    throw new Error(data.error || 'Upload failed.');
+  const parsed = await safeReadJson<{ url?: string; format?: string; size?: number; error?: string }>(
+    resp,
+    'Upload failed. Please try again.',
+  );
+  if (!parsed.ok || !parsed.data) {
+    throw new Error(parsed.rawError || 'Upload failed.');
   }
-  return data;
+  if (!resp.ok || !parsed.data.url) {
+    throw new Error(parsed.data.error || 'Upload failed.');
+  }
+  return {
+    url: parsed.data.url,
+    format: parsed.data.format || ext,
+    size: parsed.data.size || file.size,
+  };
 }
 
-// Keep unused import check satisfied
-export { addDoc };
+// ----------------------------------------------------------------------------
+// Supabase Realtime Subscriptions (auto-cleanup returned unsubscribe)
+// ----------------------------------------------------------------------------
+export function subscribeToCatalogChanges(onChange: () => void): () => void {
+  if (!supabase) return () => {};
+  const channel = supabase
+    .channel('store-catalog-realtime')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'site_config' }, onChange)
+    .subscribe();
+
+  return () => {
+    supabase?.removeChannel(channel);
+  };
+}
+
+export function subscribeToAdminChanges(onChange: () => void): () => void {
+  if (!supabase) return () => {};
+  const channel = supabase
+    .channel('admin-records-realtime')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'inquiries' }, onChange)
+    .subscribe();
+
+  return () => {
+    supabase?.removeChannel(channel);
+  };
+}

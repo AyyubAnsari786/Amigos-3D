@@ -6,25 +6,36 @@ import multer from 'multer';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 import { Resend } from 'resend';
-import { initializeApp, getApps, getApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { createServer as createViteServer } from 'vite';
-import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Initialize Firebase Admin strictly for zero-IAM verifyIdToken verification.
-const adminApp = getApps().length
-  ? getApp()
-  : initializeApp({
-      projectId: firebaseConfig.projectId,
-    });
-const adminAuth = getAuth(adminApp);
+const BOOTSTRAPPED_ADMIN_EMAILS = new Set(['iamayyubansari@gmail.com', 'amigos3dworld@gmail.com']);
+const DEFAULT_OWNER_EMAIL = 'amigos3dworld@gmail.com';
+const PRODUCT_ASSETS_BUCKET = 'product-assets';
+const CUSTOM_REFERENCES_BUCKET = 'custom-references';
 
-const BOOTSTRAPPED_ADMIN_EMAIL = 'iamayyubansari@gmail.com';
+function getSupabaseAdmin(): SupabaseClient | null {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!url || !serviceKey) return null;
+  return createClient(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function getSupabasePublicServer(): SupabaseClient | null {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  if (!url || !anonKey) return null;
+  return createClient(url, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
 
 const app = express();
 app.set('trust proxy', true);
@@ -37,7 +48,7 @@ app.use((_req, res, next) => {
   next();
 });
 
-// Safe uploads directory
+// Local fallback directory (used only in non-serverless preview when Supabase Storage isn't configured)
 const uploadsDir = path.resolve(process.cwd(), 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
@@ -62,7 +73,25 @@ const upload = multer({
   },
 });
 
-// Simple sliding-window rate limiter per IP
+function handleSingleUpload(req: express.Request, res: express.Response, next: express.NextFunction) {
+  upload.single('file')(req, res, (err: unknown) => {
+    if (err instanceof multer.MulterError) {
+      const msg =
+        err.code === 'LIMIT_FILE_SIZE'
+          ? 'File is too large. Images up to 5 MB and 3D models up to 25 MB are supported.'
+          : err.message || 'Upload error.';
+      res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: msg });
+      return;
+    }
+    if (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to parse uploaded file.' });
+      return;
+    }
+    next();
+  });
+}
+
+// Sliding-window rate limiter per IP
 const rateBuckets = new Map<string, number[]>();
 function isRateLimited(key: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
@@ -97,7 +126,22 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function sanitizeImageBufferHeader(ext: string, buf: Buffer): boolean {
+function safeLinkUrl(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('/uploads/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return trimmed;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function validateFileBufferHeader(ext: string, buf: Buffer): boolean {
   if (ext === '.jpg' || ext === '.jpeg') {
     return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
   }
@@ -115,19 +159,11 @@ function sanitizeImageBufferHeader(ext: string, buf: Buffer): boolean {
     return trimmed.startsWith('{');
   }
   if (ext === '.stl') {
-    // STL can be binary (80-byte header + uint32 triangle count) or ASCII ("solid ...")
     if (buf.length >= 84) return true;
     const head = buf.subarray(0, 16).toString('utf8').trimStart().toLowerCase();
     return head.startsWith('solid');
   }
   return false;
-}
-
-function isAuthorizedAdminToken(email?: string, emailVerified?: boolean): boolean {
-  if (!email || !emailVerified) return false;
-  const normalized = email.trim().toLowerCase();
-  const configuredAdmin = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-  return normalized === BOOTSTRAPPED_ADMIN_EMAIL || (Boolean(configuredAdmin) && normalized === configuredAdmin);
 }
 
 async function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
@@ -141,20 +177,55 @@ async function requireAdmin(req: express.Request, res: express.Response, next: e
     res.status(401).json({ error: 'Missing authentication token.' });
     return;
   }
+
+  const client = getSupabaseAdmin() || getSupabasePublicServer();
+  if (!client) {
+    res.status(503).json({ error: 'Supabase authentication is not configured on the server.' });
+    return;
+  }
+
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    if (!isAuthorizedAdminToken(decoded.email, decoded.email_verified)) {
+    const { data, error } = await client.auth.getUser(token);
+    if (error || !data.user) {
+      res.status(401).json({ error: 'Invalid or expired session token.' });
+      return;
+    }
+
+    const user = data.user;
+    if (!user.email || !user.email_confirmed_at) {
+      res.status(403).json({ error: 'Verified email address required.' });
+      return;
+    }
+
+    const normalized = user.email.trim().toLowerCase();
+    const configuredAdmin = (process.env.ADMIN_EMAIL || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
+    let authorized = BOOTSTRAPPED_ADMIN_EMAILS.has(normalized) || (Boolean(configuredAdmin) && normalized === configuredAdmin);
+
+    if (!authorized) {
+      const { data: adminRow } = await client
+        .from('admins')
+        .select('role')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      authorized = Boolean(adminRow);
+    }
+
+    if (!authorized) {
       res.status(403).json({ error: 'Admin privileges required.' });
       return;
     }
+
     next();
-  } catch (err) {
-    console.error('Token verification failed:', err instanceof Error ? err.message : 'unknown');
+  } catch {
     res.status(401).json({ error: 'Invalid or expired session token.' });
   }
 }
 
-function saveValidatedUpload(file: Express.Multer.File, prefix: string): { url: string; format: string; size: number } {
+async function saveValidatedUpload(
+  file: Express.Multer.File,
+  isPrivate: boolean,
+  prefix: string,
+): Promise<{ url: string; format: string; size: number; path?: string }> {
   const ext = path.extname(file.originalname || '').toLowerCase();
   if (!ALLOWED_EXTENSIONS.has(ext)) {
     throw new Error('Unsupported file type. Allowed: JPG, PNG, WEBP, GLB, GLTF, STL.');
@@ -164,11 +235,42 @@ function saveValidatedUpload(file: Express.Multer.File, prefix: string): { url: 
   if (file.size > maxBytes) {
     throw new Error(isImage ? 'Images must be 5 MB or smaller.' : '3D model files must be 25 MB or smaller.');
   }
-  if (!sanitizeImageBufferHeader(ext, file.buffer)) {
+  if (!validateFileBufferHeader(ext, file.buffer)) {
     throw new Error('File contents do not match the declared file extension.');
   }
 
   const safeName = `${prefix}${crypto.randomUUID()}${ext}`;
+  const mimeType = MIME_BY_EXT[ext] || 'application/octet-stream';
+  const sbAdmin = getSupabaseAdmin();
+
+  if (sbAdmin) {
+    const bucket = isPrivate ? CUSTOM_REFERENCES_BUCKET : PRODUCT_ASSETS_BUCKET;
+    const objectPath = `${isPrivate ? 'references' : 'catalog'}/${safeName}`;
+    const { error: uploadErr } = await sbAdmin.storage.from(bucket).upload(objectPath, file.buffer, {
+      contentType: mimeType,
+      cacheControl: '86400',
+      upsert: false,
+    });
+    if (uploadErr) {
+      throw new Error(`Supabase Storage upload failed: ${uploadErr.message}`);
+    }
+
+    if (isPrivate) {
+      // Private files receive a 7-day signed URL instead of exposing the bucket publicly
+      const { data: signedData, error: signErr } = await sbAdmin.storage
+        .from(bucket)
+        .createSignedUrl(objectPath, 60 * 60 * 24 * 7);
+      if (signErr || !signedData?.signedUrl) {
+        throw new Error('Uploaded file securely, but failed to generate signed preview link.');
+      }
+      return { url: signedData.signedUrl, format: ext.replace('.', ''), size: file.size, path: objectPath };
+    }
+
+    const { data: pubData } = sbAdmin.storage.from(bucket).getPublicUrl(objectPath);
+    return { url: pubData.publicUrl, format: ext.replace('.', ''), size: file.size, path: objectPath };
+  }
+
+  // Local Express fallback strictly confined to ./uploads (for preview before Supabase keys are set)
   const targetPath = path.resolve(uploadsDir, safeName);
   if (!targetPath.startsWith(uploadsDir + path.sep)) {
     throw new Error('Invalid destination path.');
@@ -181,7 +283,7 @@ function saveValidatedUpload(file: Express.Multer.File, prefix: string): { url: 
   };
 }
 
-// Serve uploaded images and 3D models safely with strict filename regex & path confinement
+// Serve local preview uploads safely with strict filename regex & path confinement
 app.get('/uploads/:filename', (req, res) => {
   const filename = req.params.filename || '';
   if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|glb|gltf|stl)$/.test(filename)) {
@@ -199,31 +301,32 @@ app.get('/uploads/:filename', (req, res) => {
   res.sendFile(resolved);
 });
 
-// Safe public status (never exposes secrets or admin email address)
+// Safe public status (never exposes secrets)
 app.get('/api/status', (_req, res) => {
-  const emailConfigured = Boolean(process.env.RESEND_API_KEY && process.env.ADMIN_EMAIL);
   res.json({
     ok: true,
-    emailConfigured,
-    whatsappConfigured: Boolean(process.env.STORE_WHATSAPP),
+    supabaseConfigured: Boolean((process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL) && process.env.SUPABASE_SERVICE_ROLE_KEY),
+    emailConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
+    uploadConfigured: true,
+    whatsappConfigured: Boolean(process.env.STORE_WHATSAPP?.trim()),
   });
 });
 
-// Admin file upload (product images + GLB/GLTF/STL 3D models)
-app.post('/api/upload', requireAdmin, upload.single('file'), (req, res) => {
+// Admin file upload (product images + GLB/GLTF/STL 3D models -> public product-assets bucket)
+app.post('/api/upload', requireAdmin, handleSingleUpload, async (req, res) => {
   try {
     if (!req.file) {
       res.status(400).json({ error: 'No file uploaded.' });
       return;
     }
-    const result = saveValidatedUpload(req.file, 'asset-');
+    const result = await saveValidatedUpload(req.file, false, 'asset-');
     res.status(201).json(result);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
   }
 });
 
-// Customer custom 3D print reference file upload (rate-limited)
+// Customer custom 3D print reference file upload (private bucket + signed URL, rate-limited)
 app.post('/api/upload/custom', (req, res, next) => {
   const ip = req.ip || 'unknown';
   if (isRateLimited(`upload:${ip}`, 10, 15 * 60 * 1000)) {
@@ -231,13 +334,13 @@ app.post('/api/upload/custom', (req, res, next) => {
     return;
   }
   next();
-}, upload.single('file'), (req, res) => {
+}, handleSingleUpload, async (req, res) => {
   try {
     if (!req.file) {
       res.status(400).json({ error: 'No file uploaded.' });
       return;
     }
-    const result = saveValidatedUpload(req.file, 'custom-');
+    const result = await saveValidatedUpload(req.file, true, 'custom-');
     res.status(201).json(result);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
@@ -247,8 +350,8 @@ app.post('/api/upload/custom', (req, res, next) => {
 const orderItemSchema = z.object({
   productName: z.string().min(1).max(160),
   quantity: z.number().int().min(1).max(200),
-  unitPrice: z.number().min(0).max(10000000),
-  lineTotal: z.number().min(0).max(100000000),
+  unitPrice: z.number().min(0).max(10000000).optional(),
+  lineTotal: z.number().min(0).max(100000000).optional(),
   selectedSize: z.string().max(60).optional(),
   selectedColor: z.string().max(60).optional(),
   selectedMaterial: z.string().max(80).optional(),
@@ -266,10 +369,6 @@ const orderNotifySchema = z.object({
   state: z.string().min(2).max(80),
   pinCode: z.string().min(4).max(12),
   orderNotes: z.string().max(1000).optional(),
-  currencySymbol: z.string().min(1).max(8).default('₹'),
-  subtotal: z.number().positive().max(100000000),
-  shippingFee: z.number().min(0).max(100000),
-  totalAmount: z.number().positive().max(100000000),
   items: z.array(orderItemSchema).min(1).max(50),
 });
 
@@ -293,38 +392,45 @@ app.post('/api/orders/notify', async (req, res) => {
   }
 
   const apiKey = process.env.RESEND_API_KEY?.trim();
-  const adminEmail = process.env.ADMIN_EMAIL?.trim();
+  const adminEmail = process.env.ADMIN_EMAIL?.trim() || DEFAULT_OWNER_EMAIL;
   const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'onboarding@resend.dev';
 
-  if (!apiKey || !adminEmail) {
-    // Allow retries later once configured
+  if (!apiKey) {
     notifiedOrders.delete(order.orderNumber);
     res.json({
       emailSent: false,
       status: 'unconfigured',
-      message: 'Order saved in database. Set RESEND_API_KEY and ADMIN_EMAIL in environment secrets to enable automatic admin email alerts.',
+      message: 'Order saved in database. Set RESEND_API_KEY in server environment variables to enable automatic email alerts.',
     });
     return;
   }
 
-  const sym = escapeHtml(order.currencySymbol);
+  const totalItems = order.items.reduce((sum, i) => sum + i.quantity, 0);
+  const baseUrl = (process.env.APP_URL || '').replace(/\/$/, '');
+
   const itemRows = order.items
     .map((item) => {
       const specs = [item.selectedSize, item.selectedColor, item.selectedMaterial]
         .filter((s): s is string => Boolean(s))
         .map(escapeHtml)
         .join(' · ');
-      const notes = item.customizationNotes ? `<div style="font-size:12px;color:#666;margin-top:4px;">Note: ${escapeHtml(item.customizationNotes)}</div>` : '';
+      const notes = item.customizationNotes
+        ? `<div style="font-size:12px;color:#555;margin-top:4px;">Note: ${escapeHtml(item.customizationNotes)}</div>`
+        : '';
+      const rawRef = safeLinkUrl(item.referenceFileUrl);
+      const fullRef = rawRef ? (rawRef.startsWith('/') && baseUrl ? `${baseUrl}${rawRef}` : rawRef) : '';
+      const refHtml = fullRef
+        ? `<div style="font-size:12px;margin-top:4px;"><a href="${escapeHtml(fullRef)}" style="color:#6d28d9;">View Attached Reference File</a></div>`
+        : '';
       return `
         <tr>
           <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;">
             <strong>${escapeHtml(item.productName)}</strong>
             ${specs ? `<div style="font-size:12px;color:#555;">${specs}</div>` : ''}
             ${notes}
+            ${refHtml}
           </td>
           <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;text-align:center;">${item.quantity}</td>
-          <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;text-align:right;">${sym}${item.unitPrice.toLocaleString('en-IN')}</td>
-          <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;text-align:right;"><strong>${sym}${item.lineTotal.toLocaleString('en-IN')}</strong></td>
         </tr>`;
     })
     .join('');
@@ -343,24 +449,16 @@ app.post('/api/orders/notify', async (req, res) => {
         <p style="margin:4px 0;font-size:14px;"><strong>Address:</strong> ${escapeHtml(order.address)}, ${escapeHtml(order.city)}, ${escapeHtml(order.state)} - ${escapeHtml(order.pinCode)}</p>
         ${order.orderNotes ? `<p style="margin:8px 0 0;font-size:14px;background:#f9fafb;padding:10px;border-radius:6px;"><strong>Order Notes:</strong> ${escapeHtml(order.orderNotes)}</p>` : ''}
 
-        <h2 style="font-size:15px;margin:24px 0 8px;color:#111827;">Ordered Creations</h2>
+        <h2 style="font-size:15px;margin:24px 0 8px;color:#111827;">Ordered Creations (${totalItems} ${totalItems === 1 ? 'Item' : 'Items'})</h2>
         <table style="width:100%;border-collapse:collapse;font-size:14px;">
           <thead>
             <tr style="background:#f9fafb;text-align:left;">
-              <th style="padding:8px;border-bottom:1px solid #d1d5db;">Product</th>
+              <th style="padding:8px;border-bottom:1px solid #d1d5db;">Product &amp; Specifications</th>
               <th style="padding:8px;border-bottom:1px solid #d1d5db;text-align:center;">Qty</th>
-              <th style="padding:8px;border-bottom:1px solid #d1d5db;text-align:right;">Price</th>
-              <th style="padding:8px;border-bottom:1px solid #d1d5db;text-align:right;">Total</th>
             </tr>
           </thead>
           <tbody>${itemRows}</tbody>
         </table>
-
-        <div style="margin-top:16px;text-align:right;font-size:14px;">
-          <p style="margin:4px 0;">Subtotal: ${sym}${order.subtotal.toLocaleString('en-IN')}</p>
-          <p style="margin:4px 0;">Shipping: ${order.shippingFee === 0 ? 'Free' : `${sym}${order.shippingFee.toLocaleString('en-IN')}`}</p>
-          <p style="margin:8px 0 0;font-size:17px;"><strong>Grand Total: ${sym}${order.totalAmount.toLocaleString('en-IN')}</strong></p>
-        </div>
       </div>
     </div>
   `;
@@ -370,14 +468,25 @@ app.post('/api/orders/notify', async (req, res) => {
     const { error } = await resend.emails.send({
       from: `Amigos 3D Orders <${fromEmail}>`,
       to: [adminEmail],
-      subject: `New 3D Order ${order.orderNumber} — ${order.customerName} (${order.currencySymbol}${order.totalAmount.toLocaleString('en-IN')})`,
+      subject: `New 3D Order ${order.orderNumber} — ${order.customerName} (${totalItems} ${totalItems === 1 ? 'Item' : 'Items'})`,
       html,
     });
+    const sbAdmin = getSupabaseAdmin();
     if (error) {
       notifiedOrders.delete(order.orderNumber);
-      console.error('Resend API error:', error);
-      res.json({ emailSent: false, status: 'failed', error: 'Email provider rejected the notification.' });
+      if (sbAdmin) {
+        await sbAdmin.from('orders').update({ email_status: 'failed' }).eq('order_number', order.orderNumber);
+      }
+      console.error('Resend API error:', error.message || 'rejected');
+      res.json({
+        emailSent: false,
+        status: 'failed',
+        error: 'Email provider rejected the notification. Check RESEND_API_KEY and sender domain verification.',
+      });
       return;
+    }
+    if (sbAdmin) {
+      await sbAdmin.from('orders').update({ email_status: 'sent' }).eq('order_number', order.orderNumber);
     }
     res.json({ emailSent: true, status: 'sent' });
   } catch (err) {
@@ -409,10 +518,10 @@ app.post('/api/contact/notify', async (req, res) => {
   }
 
   const apiKey = process.env.RESEND_API_KEY?.trim();
-  const adminEmail = process.env.ADMIN_EMAIL?.trim();
+  const adminEmail = process.env.ADMIN_EMAIL?.trim() || DEFAULT_OWNER_EMAIL;
   const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'onboarding@resend.dev';
 
-  if (!apiKey || !adminEmail) {
+  if (!apiKey) {
     res.json({ emailSent: false, status: 'unconfigured' });
     return;
   }
@@ -446,7 +555,11 @@ app.post('/api/contact/notify', async (req, res) => {
   }
 });
 
-// Mount Vite in dev or static build in production
+// Return JSON 404 for unknown API paths instead of falling through to SPA HTML
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
 async function startServer() {
   if (!isProduction) {
     const vite = await createViteServer({

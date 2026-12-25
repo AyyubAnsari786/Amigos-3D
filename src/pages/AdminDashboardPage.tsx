@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { type User } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
+import { type User } from '@supabase/supabase-js';
 import {
   LogIn,
   LogOut,
@@ -20,12 +19,16 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import {
-  BOOTSTRAPPED_ADMIN_EMAIL,
-  db,
   formatCurrency,
+  isCurrentUserAdmin,
+  isSupabaseConfigured,
   logOutUser,
+  requestPasswordReset,
+  resendVerificationEmail,
+  signInWithEmail,
   signInWithGoogle,
-} from '../lib/firebase';
+  signUpWithEmail,
+} from '../lib/supabase';
 import {
   createCategory,
   deleteCategory,
@@ -37,6 +40,7 @@ import {
   saveProduct,
   saveSiteConfig,
   seedStarterCatalog,
+  subscribeToAdminChanges,
   updateCategory,
   updateInquiryStatus,
   updateOrderStatus,
@@ -112,6 +116,12 @@ export function AdminDashboardPage({
   const [checkingRole, setCheckingRole] = useState(true);
   const [tab, setTab] = useState<AdminTab>('overview');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authInfo, setAuthInfo] = useState<string | null>(null);
+  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'forgot'>('login');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authFullName, setAuthFullName] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [orders, setOrders] = useState<OrderRecord[]>([]);
@@ -149,8 +159,12 @@ export function AdminDashboardPage({
 
   useEffect(() => {
     fetch('/api/status')
-      .then((r) => r.json())
-      .then((d) => setEmailConfigured(Boolean(d.emailConfigured)))
+      .then(async (r) => {
+        const ct = r.headers.get('content-type') || '';
+        if (!r.ok || !ct.includes('application/json')) return null;
+        return r.json();
+      })
+      .then((d) => setEmailConfigured(d ? Boolean(d.emailConfigured) : null))
       .catch(() => setEmailConfigured(null));
   }, []);
 
@@ -165,15 +179,8 @@ export function AdminDashboardPage({
     setCheckingRole(true);
     const verify = async () => {
       try {
-        if (
-          user.emailVerified &&
-          user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
-        ) {
-          if (!cancelled) setIsAdminVerified(true);
-          return;
-        }
-        const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-        if (!cancelled) setIsAdminVerified(adminSnap.exists());
+        const verified = await isCurrentUserAdmin(user);
+        if (!cancelled) setIsAdminVerified(verified);
       } catch {
         if (!cancelled) setIsAdminVerified(false);
       } finally {
@@ -200,17 +207,54 @@ export function AdminDashboardPage({
   };
 
   useEffect(() => {
-    if (isAdminVerified) {
+    if (!isAdminVerified) return;
+    loadAdminRecords();
+    const unsub = subscribeToAdminChanges(() => {
       loadAdminRecords();
-    }
+    });
+    return unsub;
   }, [isAdminVerified]);
 
-  const handleSignIn = async () => {
+  const handleGoogleSignIn = async () => {
     setAuthError(null);
+    setAuthInfo(null);
     try {
-      await signInWithGoogle();
+      const { error } = await signInWithGoogle();
+      if (error) setAuthError(error.message);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Sign-in cancelled or failed.');
+    }
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthInfo(null);
+    setAuthSubmitting(true);
+    try {
+      if (authMode === 'login') {
+        const { error } = await signInWithEmail(authEmail, authPassword);
+        if (error) setAuthError(error.message);
+      } else if (authMode === 'signup') {
+        const { error } = await signUpWithEmail(authEmail, authPassword, authFullName);
+        if (error) {
+          setAuthError(error.message);
+        } else {
+          setAuthInfo('Account created! Please check your email to verify your address before signing in.');
+          setAuthMode('login');
+        }
+      } else {
+        const { error } = await requestPasswordReset(authEmail);
+        if (error) {
+          setAuthError(error.message);
+        } else {
+          setAuthInfo('Password reset link sent. Please check your inbox.');
+        }
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Authentication request failed.');
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
@@ -485,23 +529,106 @@ export function AdminDashboardPage({
 
   if (!user) {
     return (
-      <section className="mx-auto max-w-md px-6 py-24 text-center">
+      <section className="mx-auto max-w-md px-6 py-20">
         <div className="rounded-xl border border-white/10 bg-[#101017] p-8">
-          <p className="text-xs font-medium tracking-[0.18em] text-[#d4af37]">Restricted Area</p>
-          <h1 className="mt-2 font-display text-2xl font-semibold text-white">Admin Dashboard</h1>
-          <p className="mt-3 text-sm text-zinc-400">
-            Sign in with your authorized studio Google account to manage products, categories,
-            orders, and storefront settings.
+          <p className="text-center text-xs font-medium tracking-[0.18em] text-[#d4af37]">Restricted Area</p>
+          <h1 className="mt-2 text-center font-display text-2xl font-semibold text-white">
+            {authMode === 'login'
+              ? 'Admin Sign In'
+              : authMode === 'signup'
+                ? 'Create Studio Account'
+                : 'Reset Password'}
+          </h1>
+          <p className="mt-2 text-center text-xs text-zinc-400">
+            {isSupabaseConfigured
+              ? 'Sign in with your verified Supabase account to manage products, categories, orders, and storefront settings.'
+              : 'Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable admin authentication.'}
           </p>
-          {authError && <p className="mt-4 text-xs text-rose-400">{authError}</p>}
-          <button
-            type="button"
-            onClick={handleSignIn}
-            className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#d4af37] px-5 py-3 text-sm font-semibold text-[#0b0b10] transition-colors hover:bg-[#f0d27a]"
-          >
-            <LogIn className="h-4 w-4" />
-            <span>Sign in with Google</span>
-          </button>
+
+          <form onSubmit={handleAuthSubmit} className="mt-6 space-y-4">
+            {authMode === 'signup' && (
+              <div>
+                <label className="block text-xs text-zinc-400">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={authFullName}
+                  onChange={(e) => setAuthFullName(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-white/12 bg-[#0b0b12] px-3 py-2.5 text-sm text-zinc-100 focus:border-[#d4af37]/60 focus:outline-none"
+                />
+              </div>
+            )}
+            <div>
+              <label className="block text-xs text-zinc-400">Email Address</label>
+              <input
+                type="email"
+                required
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                placeholder="amigos3dworld@gmail.com"
+                className="mt-1 w-full rounded-lg border border-white/12 bg-[#0b0b12] px-3 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#d4af37]/60 focus:outline-none"
+              />
+            </div>
+            {authMode !== 'forgot' && (
+              <div>
+                <label className="block text-xs text-zinc-400">Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-white/12 bg-[#0b0b12] px-3 py-2.5 text-sm text-zinc-100 focus:border-[#d4af37]/60 focus:outline-none"
+                />
+              </div>
+            )}
+
+            {authError && <p className="text-xs text-rose-400">{authError}</p>}
+            {authInfo && <p className="text-xs text-emerald-400">{authInfo}</p>}
+
+            <button
+              type="submit"
+              disabled={authSubmitting || !isSupabaseConfigured}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#d4af37] px-5 py-3 text-sm font-semibold text-[#0b0b10] transition-colors hover:bg-[#f0d27a] disabled:opacity-50"
+            >
+              {authSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
+              <span>
+                {authMode === 'login'
+                  ? 'Sign In'
+                  : authMode === 'signup'
+                    ? 'Create Account'
+                    : 'Send Reset Link'}
+              </span>
+            </button>
+          </form>
+
+          {authMode === 'login' && (
+            <button
+              type="button"
+              disabled={!isSupabaseConfigured}
+              onClick={handleGoogleSignIn}
+              className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-white/15 bg-white/5 px-5 py-2.5 text-sm font-medium text-zinc-100 transition-colors hover:border-[#d4af37]/50 disabled:opacity-50"
+            >
+              <span>Continue with Google</span>
+            </button>
+          )}
+
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
+            {authMode === 'login' ? (
+              <>
+                <button type="button" onClick={() => { setAuthMode('forgot'); setAuthError(null); setAuthInfo(null); }} className="hover:text-[#f0d27a]">
+                  Forgot password?
+                </button>
+                <button type="button" onClick={() => { setAuthMode('signup'); setAuthError(null); setAuthInfo(null); }} className="hover:text-[#f0d27a]">
+                  Create account
+                </button>
+              </>
+            ) : (
+              <button type="button" onClick={() => { setAuthMode('login'); setAuthError(null); setAuthInfo(null); }} className="hover:text-[#f0d27a]">
+                ← Back to sign in
+              </button>
+            )}
+          </div>
         </div>
       </section>
     );
@@ -513,17 +640,33 @@ export function AdminDashboardPage({
         <div className="rounded-xl border border-white/10 bg-[#101017] p-8">
           <h1 className="font-display text-2xl font-semibold text-white">Access Restricted</h1>
           <p className="mt-3 text-sm text-zinc-400">
-            Signed in as <span className="text-zinc-200">{user.email}</span>. This account does not
-            have admin permissions for Amigos 3D Printing World.
+            Signed in as <span className="text-zinc-200">{user.email}</span>.{' '}
+            {!user.email_confirmed_at
+              ? 'Please verify your email address first.'
+              : 'This account does not have admin permissions for Amigos 3D Printing World.'}
           </p>
-          <button
-            type="button"
-            onClick={() => logOutUser()}
-            className="mt-6 inline-flex items-center gap-2 rounded-lg border border-white/15 px-5 py-2.5 text-sm text-zinc-200 hover:border-white/30"
-          >
-            <LogOut className="h-4 w-4" />
-            <span>Sign Out</span>
-          </button>
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
+            {!user.email_confirmed_at && user.email && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await resendVerificationEmail(user.email!);
+                  setNotice({ type: 'ok', text: 'Verification email resent.' });
+                }}
+                className="rounded-lg border border-[#d4af37]/50 px-4 py-2.5 text-sm text-[#f0d27a] hover:bg-[#d4af37]/10"
+              >
+                Resend Verification
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => logOutUser()}
+              className="inline-flex items-center gap-2 rounded-lg border border-white/15 px-5 py-2.5 text-sm text-zinc-200 hover:border-white/30"
+            >
+              <LogOut className="h-4 w-4" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </section>
     );
@@ -639,8 +782,8 @@ export function AdminDashboardPage({
                 <h2 className="text-sm font-semibold text-white">Order Email Notifications</h2>
                 <p className="mt-1 text-xs leading-relaxed text-zinc-400">
                   {emailConfigured === true
-                    ? 'Transactional email alerts are configured and active on the server.'
-                    : 'Set RESEND_API_KEY and ADMIN_EMAIL in your server environment secrets to automatically email new orders to your inbox. Orders are always stored securely in the Orders tab.'}
+                    ? `Transactional email alerts are active and delivering new orders to ${config.businessEmail || 'amigos3dworld@gmail.com'}.`
+                    : `Set RESEND_API_KEY (and optional ADMIN_EMAIL, defaulting to ${config.businessEmail || 'amigos3dworld@gmail.com'}) in your server/Vercel environment variables to automatically email every new order. Orders are always stored securely in the Orders tab.`}
                 </p>
               </div>
             </div>
@@ -1238,7 +1381,11 @@ export function AdminDashboardPage({
                       type="file"
                       accept=".jpg,.jpeg,.png,.webp"
                       className="hidden"
-                      onChange={(e) => e.target.files?.[0] && handleUploadFile(e.target.files[0], 'image')}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) handleUploadFile(file, 'image');
+                      }}
                     />
                   </label>
                 </div>
@@ -1261,7 +1408,11 @@ export function AdminDashboardPage({
                       type="file"
                       accept=".glb,.gltf,.stl"
                       className="hidden"
-                      onChange={(e) => e.target.files?.[0] && handleUploadFile(e.target.files[0], 'model')}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) handleUploadFile(file, 'model');
+                      }}
                     />
                   </label>
                 </div>

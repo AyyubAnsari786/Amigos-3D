@@ -174,7 +174,11 @@ export function CustomizePage({ onAddCustomToCart }: CustomizePageProps) {
                 type="file"
                 accept=".stl,.glb,.gltf,.jpg,.jpeg,.png,.webp"
                 className="hidden"
-                onChange={(e) => handleFileChange(e.target.files?.[0])}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) handleFileChange(file);
+                }}
               />
               <button
                 type="button"

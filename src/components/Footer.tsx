@@ -1,4 +1,4 @@
-import { safeUrl } from '../lib/firebase';
+import { safeUrl } from '../lib/supabase';
 import type { PageRoute, SiteConfig } from '../types';
 
 interface FooterProps {
@@ -99,7 +99,14 @@ export function Footer({ config, onNavigate }: FooterProps) {
           <h3 className="text-xs font-semibold tracking-[0.14em] text-zinc-200">Studio Contact</h3>
           <div className="mt-4 space-y-2 text-sm">
             <p className="text-zinc-300 tabular-nums">{config.businessPhone}</p>
-            <p>{config.businessEmail}</p>
+            <p>
+              <a
+                href={`mailto:${config.businessEmail}`}
+                className="transition-colors hover:text-[#f0d27a] break-all"
+              >
+                {config.businessEmail}
+              </a>
+            </p>
             <p className="text-xs leading-relaxed text-zinc-500">{config.businessAddress}</p>
           </div>
         </div>

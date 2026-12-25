@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Phone, Mail, MapPin, MessageCircle, Loader2, CheckCircle2 } from 'lucide-react';
 import { submitContactInquiry } from '../lib/storeService';
-import { safeUrl } from '../lib/firebase';
+import { safeUrl } from '../lib/supabase';
 import type { SiteConfig } from '../types';
 
 interface ContactPageProps {
@@ -181,7 +181,12 @@ export function ContactPage({ config }: ContactPageProps) {
               <Mail className="mt-0.5 h-4 w-4 text-[#d4af37]" />
               <div>
                 <p className="text-xs text-zinc-500">Business Email</p>
-                <p className="mt-0.5 text-sm text-zinc-100">{config.businessEmail}</p>
+                <a
+                  href={`mailto:${config.businessEmail}`}
+                  className="mt-0.5 block text-sm text-zinc-100 transition-colors hover:text-[#f0d27a] break-all"
+                >
+                  {config.businessEmail}
+                </a>
               </div>
             </div>
 
@@ -192,6 +197,17 @@ export function ContactPage({ config }: ContactPageProps) {
                 <p className="mt-0.5 text-sm leading-relaxed text-zinc-200">{config.businessAddress}</p>
               </div>
             </div>
+
+            {safeUrl(config.instagramUrl) && (
+              <a
+                href={safeUrl(config.instagramUrl)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/15 bg-white/5 px-4 py-2.5 text-sm font-medium text-zinc-100 transition-colors hover:border-[#d4af37]/50 hover:text-[#f0d27a]"
+              >
+                <span>Follow on Instagram</span>
+              </a>
+            )}
 
             {waDigits && (
               <a

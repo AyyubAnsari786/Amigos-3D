@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Box } from 'lucide-react';
-import { safeUrl } from '../lib/firebase';
+import { safeUrl } from '../lib/supabase';
 
 interface ProductMediaProps {
   src?: string;
