@@ -8,7 +8,10 @@ interface FooterProps {
 
 export function Footer({ config, onNavigate }: FooterProps) {
   const year = new Date().getFullYear();
-  const waDigits = config.whatsappNumber.replace(/[^0-9]/g, '');
+  const rawWaDigits = config.whatsappNumber.replace(/[^0-9]/g, '');
+  const waDigits = rawWaDigits.length === 10 ? `91${rawWaDigits}` : rawWaDigits;
+  const rawPhoneDigits = config.businessPhone.replace(/[^0-9]/g, '');
+  const telHref = rawPhoneDigits.length === 10 ? `tel:+91${rawPhoneDigits}` : `tel:+${rawPhoneDigits}`;
 
   return (
     <footer className="border-t border-white/10 bg-[#06060a] px-6 py-16 text-zinc-400 md:px-10">
@@ -98,7 +101,11 @@ export function Footer({ config, onNavigate }: FooterProps) {
         <div>
           <h3 className="text-xs font-semibold tracking-[0.14em] text-zinc-200">Studio Contact</h3>
           <div className="mt-4 space-y-2 text-sm">
-            <p className="text-zinc-300 tabular-nums">{config.businessPhone}</p>
+            <p className="text-zinc-300 tabular-nums">
+              <a href={telHref} className="transition-colors hover:text-[#f0d27a]">
+                {config.businessPhone}
+              </a>
+            </p>
             <p>
               <a
                 href={`mailto:${config.businessEmail}`}

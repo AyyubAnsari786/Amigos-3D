@@ -30,6 +30,8 @@ import type {
 
 const LEGACY_PLACEHOLDER_EMAILS = new Set(['studio@amigos3d.com']);
 const LEGACY_PLACEHOLDER_ADDRESS_PREFIX = 'Studio 14, Artisan Craft District, Mumbai';
+const LEGACY_PLACEHOLDER_PHONES = new Set(['+91 98200 00000', '98200 00000', '9820000000', '919820000000']);
+const LEGACY_PLACEHOLDER_WHATSAPP = new Set(['919820000000', '9820000000']);
 
 async function safeReadJson<T extends Record<string, unknown>>(
   resp: Response,
@@ -81,6 +83,15 @@ function mapSiteConfig(row: Record<string, unknown>): SiteConfig {
     currencySymbol: String(row.currency_symbol ?? '₹'),
     updatedAt: row.updated_at,
   };
+  if (!merged.businessPhone || LEGACY_PLACEHOLDER_PHONES.has(merged.businessPhone.trim())) {
+    merged.businessPhone = DEFAULT_SITE_CONFIG.businessPhone;
+  }
+  const waClean = merged.whatsappNumber.replace(/[^0-9]/g, '');
+  if (!waClean || LEGACY_PLACEHOLDER_WHATSAPP.has(waClean)) {
+    merged.whatsappNumber = DEFAULT_SITE_CONFIG.whatsappNumber;
+  } else {
+    merged.whatsappNumber = waClean.length === 10 ? `91${waClean}` : waClean;
+  }
   if (!merged.businessEmail || LEGACY_PLACEHOLDER_EMAILS.has(merged.businessEmail.trim().toLowerCase())) {
     merged.businessEmail = DEFAULT_SITE_CONFIG.businessEmail;
   }

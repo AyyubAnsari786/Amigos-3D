@@ -307,6 +307,8 @@ export function buildOrderEmailHtml(
 
         <div style="background:#f9fafb;border-top:1px solid #e5e7eb;padding:16px 28px;font-size:12px;color:#6b7280;text-align:center;">
           Amigos 3D Printing World · Yemmiganur, Andhra Pradesh, India<br />
+          <a href="tel:+918341646378" style="color:#6d28d9;text-decoration:none;">8341646378</a> ·
+          <a href="https://wa.me/918341646378" style="color:#6d28d9;text-decoration:none;">WhatsApp</a> ·
           <a href="mailto:amigos3dworld@gmail.com" style="color:#6d28d9;text-decoration:none;">amigos3dworld@gmail.com</a> ·
           <a href="https://www.instagram.com/amigos_3d_printer/" style="color:#6d28d9;text-decoration:none;">Instagram</a>
         </div>

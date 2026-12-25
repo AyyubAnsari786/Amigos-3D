@@ -24,8 +24,8 @@ INSERT INTO public.site_config (
   'Custom-made 3D creations with insured doorstep delivery across India',
   'Bring Your Imagination to Life in 3D',
   'Discover, Customize and Order Unique 3D Printed Creations.',
-  '+91 98200 00000',
-  '919820000000',
+  '8341646378',
+  '918341646378',
   'amigos3dworld@gmail.com',
   'Yemmiganur, Andhra Pradesh, India',
   '',
@@ -38,6 +38,8 @@ INSERT INTO public.site_config (
 )
 ON CONFLICT (id) DO UPDATE
 SET
+  business_phone = EXCLUDED.business_phone,
+  whatsapp_number = EXCLUDED.whatsapp_number,
   business_email = EXCLUDED.business_email,
   business_address = EXCLUDED.business_address,
   instagram_url = EXCLUDED.instagram_url,

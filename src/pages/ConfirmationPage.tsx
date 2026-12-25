@@ -8,7 +8,10 @@ interface ConfirmationPageProps {
 }
 
 export function ConfirmationPage({ order, config, onNavigate }: ConfirmationPageProps) {
-  const waDigits = config.whatsappNumber.replace(/[^0-9]/g, '');
+  const rawWaDigits = config.whatsappNumber.replace(/[^0-9]/g, '');
+  const waDigits = rawWaDigits.length === 10 ? `91${rawWaDigits}` : rawWaDigits;
+  const rawPhoneDigits = config.businessPhone.replace(/[^0-9]/g, '');
+  const telHref = rawPhoneDigits.length === 10 ? `tel:+91${rawPhoneDigits}` : `tel:+${rawPhoneDigits}`;
   const waText = encodeURIComponent(
     `Hello Amigos 3D Printing World! I just placed order ${order.orderNumber} (${order.itemCount} item(s)). Looking forward to confirmation.`,
   );
@@ -53,7 +56,15 @@ export function ConfirmationPage({ order, config, onNavigate }: ConfirmationPage
               ? order.customerEmailStatus === 'sent' && order.customerEmail
                 ? `Order notification delivered to our studio and confirmation sent to ${order.customerEmail}.`
                 : 'An automatic order summary email has been delivered to the studio admin.'
-              : 'Your order is safely saved in our admin dashboard. For instant confirmation, tap WhatsApp below to share your Order ID.'}
+              : (
+                <>
+                  Your order is safely saved in our admin dashboard. For instant confirmation, tap WhatsApp below or call{' '}
+                  <a href={telHref} className="text-[#f0d27a] underline hover:text-white tabular-nums">
+                    {config.businessPhone}
+                  </a>
+                  .
+                </>
+              )}
           </span>
         </div>
 

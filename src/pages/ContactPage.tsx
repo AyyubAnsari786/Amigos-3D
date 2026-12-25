@@ -18,7 +18,10 @@ export function ContactPage({ config }: ContactPageProps) {
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const waDigits = config.whatsappNumber.replace(/[^0-9]/g, '');
+  const rawWaDigits = config.whatsappNumber.replace(/[^0-9]/g, '');
+  const waDigits = rawWaDigits.length === 10 ? `91${rawWaDigits}` : rawWaDigits;
+  const rawPhoneDigits = config.businessPhone.replace(/[^0-9]/g, '');
+  const telHref = rawPhoneDigits.length === 10 ? `tel:+91${rawPhoneDigits}` : `tel:+${rawPhoneDigits}`;
   const mapUrl = safeUrl(config.mapEmbedUrl);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -173,7 +176,12 @@ export function ContactPage({ config }: ContactPageProps) {
               <Phone className="mt-0.5 h-4 w-4 text-[#d4af37]" />
               <div>
                 <p className="text-xs text-zinc-500">Business Phone</p>
-                <p className="mt-0.5 text-sm text-zinc-100 tabular-nums">{config.businessPhone}</p>
+                <a
+                  href={telHref}
+                  className="mt-0.5 block text-sm text-zinc-100 tabular-nums transition-colors hover:text-[#f0d27a]"
+                >
+                  {config.businessPhone}
+                </a>
               </div>
             </div>
 

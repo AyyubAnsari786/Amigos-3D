@@ -17,7 +17,7 @@ Copy `.env.example` to `.env` locally (never commit `.env`), and add the same va
 - `ADMIN_EMAIL` — Recipient owner email (defaults to `amigos3dworld@gmail.com`)
 - `RESEND_FROM_EMAIL` — **Verified** sender address in Resend (e.g., `orders@yourdomain.com`). The default sandbox address `onboarding@resend.dev` can only send to your own Resend account email—verify a custom domain in Resend to deliver reliably to `amigos3dworld@gmail.com` and customer confirmation addresses.
 - `APP_URL` — Public site URL (e.g., `https://your-site.vercel.app`)
-- `STORE_WHATSAPP` — Optional WhatsApp number in digits only (e.g., `919820000000`)
+- `STORE_WHATSAPP` — Optional WhatsApp number in digits only (e.g., `918341646378`)
 
 ## Supabase Setup Steps
 
