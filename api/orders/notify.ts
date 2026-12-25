@@ -97,6 +97,12 @@ export default async function handler(req: VercelLikeRequest, res: VercelLikeRes
   }
 
   const totalItems = order.items.reduce((sum, i) => sum + i.quantity, 0);
+  const computedTotal = order.items.reduce((sum, i) => {
+    const unit = Number(i.unitPrice || 0);
+    const line = Number(i.lineTotal || unit * i.quantity);
+    return sum + (line > 1 ? line : 0);
+  }, 0);
+  const showPriceColumn = computedTotal > 0;
   const baseUrl = (process.env.APP_URL || '').replace(/\/$/, '');
 
   const itemRows = order.items
@@ -113,6 +119,10 @@ export default async function handler(req: VercelLikeRequest, res: VercelLikeRes
       const refHtml = fullRef
         ? `<div style="font-size:12px;margin-top:4px;"><a href="${escapeHtml(fullRef)}" style="color:#6d28d9;">View Attached Reference File</a></div>`
         : '';
+      const lineTotal = Number(item.lineTotal || (item.unitPrice || 0) * item.quantity);
+      const priceCell = showPriceColumn
+        ? `<td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;text-align:right;white-space:nowrap;">${lineTotal > 1 ? `₹${lineTotal.toLocaleString('en-IN')}` : '—'}</td>`
+        : '';
       return `
         <tr>
           <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;">
@@ -122,6 +132,7 @@ export default async function handler(req: VercelLikeRequest, res: VercelLikeRes
             ${refHtml}
           </td>
           <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;text-align:center;">${item.quantity}</td>
+          ${priceCell}
         </tr>`;
     })
     .join('');
@@ -146,10 +157,12 @@ export default async function handler(req: VercelLikeRequest, res: VercelLikeRes
             <tr style="background:#f9fafb;text-align:left;">
               <th style="padding:8px;border-bottom:1px solid #d1d5db;">Product &amp; Specifications</th>
               <th style="padding:8px;border-bottom:1px solid #d1d5db;text-align:center;">Qty</th>
+              ${showPriceColumn ? '<th style="padding:8px;border-bottom:1px solid #d1d5db;text-align:right;">Total</th>' : ''}
             </tr>
           </thead>
           <tbody>${itemRows}</tbody>
         </table>
+        ${showPriceColumn ? `<p style="margin:12px 0 0;text-align:right;font-size:15px;"><strong>Order Total: ₹${computedTotal.toLocaleString('en-IN')}</strong></p>` : ''}
       </div>
     </div>
   `;

@@ -3,7 +3,7 @@ import {
   requireSupabase,
   authFetch,
   slugify,
-  PRODUCT_ASSETS_BUCKET,
+  STORAGE_BUCKETS,
 } from './supabase';
 import { DEFAULT_CATEGORIES, DEFAULT_PRODUCTS, DEFAULT_SITE_CONFIG } from '../data/catalog';
 import type {
@@ -11,13 +11,21 @@ import type {
   CategoryRecord,
   EmailStatus,
   InquiryRecord,
+  InventoryMovementRecord,
+  InventoryRecord,
   ModelFormat,
   OrderItemRecord,
   OrderRecord,
   OrderStatus,
+  PrinterRecord,
+  PrinterStatus,
   ProceduralSculptureType,
+  ProductMediaRecord,
+  ProductPublishStatus,
   ProductRecord,
   SiteConfig,
+  StockStatusLabel,
+  StorageBucketName,
 } from '../types';
 
 const LEGACY_PLACEHOLDER_EMAILS = new Set(['studio@amigos3d.com']);
@@ -100,21 +108,35 @@ function mapCategory(row: Record<string, unknown>): CategoryRecord {
 }
 
 function mapProduct(row: Record<string, unknown>): ProductRecord {
+  const stock = Number(row.stock ?? 0);
+  const status = (row.status as ProductPublishStatus) || 'published';
+  const isPublished = row.is_published !== false && status === 'published';
   return {
     id: String(row.id),
     name: String(row.name),
     slug: String(row.slug),
+    sku: row.sku ? String(row.sku) : '',
     categoryId: String(row.category_id ?? ''),
     categoryName: String(row.category_name ?? ''),
     description: String(row.description ?? ''),
     price: Number(row.price ?? 0),
     compareAtPrice: Number(row.compare_at_price ?? 0),
-    stock: Number(row.stock ?? 0),
-    inStock: Boolean(row.in_stock),
+    stock,
+    reservedStock: Number(row.reserved_stock ?? 0),
+    lowStockThreshold: Number(row.low_stock_threshold ?? 5),
+    inStock: Boolean(row.in_stock) && stock > 0 && status !== 'archived',
+    isPublished,
+    status,
+    tags: Array.isArray(row.tags) ? (row.tags as string[]) : [],
+    specifications:
+      row.specifications && typeof row.specifications === 'object'
+        ? (row.specifications as Record<string, string>)
+        : {},
     featured: Boolean(row.featured),
     bestSeller: Boolean(row.best_seller),
     newArrival: Boolean(row.new_arrival),
     images: Array.isArray(row.images) ? (row.images as string[]) : [],
+    videos: Array.isArray(row.videos) ? (row.videos as string[]) : [],
     modelUrl: String(row.model_url ?? ''),
     modelFormat: (row.model_format as ModelFormat) || 'procedural',
     proceduralType: (row.procedural_type as ProceduralSculptureType) || 'lotus',
@@ -126,6 +148,65 @@ function mapProduct(row: Record<string, unknown>): ProductRecord {
     leadTimeDays: String(row.lead_time_days ?? '4–6 business days'),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function mapMedia(row: Record<string, unknown>): ProductMediaRecord {
+  return {
+    id: String(row.id),
+    productId: row.product_id ? String(row.product_id) : null,
+    bucketId: (row.bucket_id as StorageBucketName) || 'product-images',
+    objectPath: String(row.object_path),
+    publicUrl: String(row.public_url),
+    mediaType: (row.media_type as 'image' | 'video' | 'model') || 'image',
+    mimeType: String(row.mime_type || ''),
+    fileName: String(row.file_name || ''),
+    fileSize: Number(row.file_size || 0),
+    isPrimary: Boolean(row.is_primary),
+    sortOrder: Number(row.sort_order || 0),
+    createdAt: row.created_at,
+  };
+}
+
+function mapPrinter(row: Record<string, unknown>): PrinterRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    model: String(row.model ?? ''),
+    serialNumber: row.serial_number ? String(row.serial_number) : '',
+    buildVolume: String(row.build_volume ?? ''),
+    status: (row.status as PrinterStatus) || 'Active',
+    imageUrl: String(row.image_url ?? ''),
+    lastServiceDate: row.last_service_date ? String(row.last_service_date) : '',
+    notes: String(row.notes ?? ''),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapInventory(row: Record<string, unknown>): InventoryRecord {
+  return {
+    productId: String(row.product_id),
+    totalQuantity: Number(row.total_quantity ?? 0),
+    availableQuantity: Number(row.available_quantity ?? 0),
+    reservedQuantity: Number(row.reserved_quantity ?? 0),
+    minThreshold: Number(row.min_threshold ?? 5),
+    stockStatus: (row.stock_status as StockStatusLabel) || 'In Stock',
+    updatedAt: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function mapMovement(row: Record<string, unknown>): InventoryMovementRecord {
+  return {
+    id: String(row.id),
+    productId: String(row.product_id),
+    changeAmount: Number(row.change_amount ?? 0),
+    previousAvailable: Number(row.previous_available ?? 0),
+    newAvailable: Number(row.new_available ?? 0),
+    movementType: (row.movement_type as InventoryMovementRecord['movementType']) || 'manual_adjustment',
+    reason: String(row.reason ?? ''),
+    orderId: row.order_id ? String(row.order_id) : null,
+    createdAt: row.created_at ? String(row.created_at) : undefined,
   };
 }
 
@@ -141,11 +222,13 @@ function mapOrder(row: Record<string, unknown>): OrderRecord {
     state: String(row.state),
     pinCode: String(row.pin_code),
     orderNotes: String(row.order_notes ?? ''),
+    internalNotes: String(row.internal_notes ?? ''),
+    inventoryDeducted: Boolean(row.inventory_deducted),
     subtotal: Number(row.subtotal ?? 0),
     shippingFee: Number(row.shipping_fee ?? 0),
     totalAmount: Number(row.total_amount ?? 0),
     itemCount: Number(row.item_count ?? 1),
-    status: (row.status as OrderStatus) || 'Pending',
+    status: (row.status as OrderStatus) || 'Pending Confirmation',
     emailStatus: (row.email_status as EmailStatus) || 'pending',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -195,12 +278,9 @@ export async function fetchSiteConfig(): Promise<SiteConfig> {
       .select('*')
       .eq('id', 'store')
       .maybeSingle();
-    if (error || !data) {
-      return DEFAULT_SITE_CONFIG;
-    }
+    if (error || !data) return DEFAULT_SITE_CONFIG;
     return mapSiteConfig(data as Record<string, unknown>);
-  } catch (err) {
-    console.warn('Using default store config:', err instanceof Error ? err.message : err);
+  } catch {
     return DEFAULT_SITE_CONFIG;
   }
 }
@@ -229,7 +309,7 @@ export async function saveSiteConfig(config: SiteConfig): Promise<void> {
 }
 
 // ----------------------------------------------------------------------------
-// Categories & Products
+// Categories
 // ----------------------------------------------------------------------------
 export async function fetchCategories(includeInactive = false): Promise<CategoryRecord[]> {
   if (!supabase) return [];
@@ -241,24 +321,7 @@ export async function fetchCategories(includeInactive = false): Promise<Category
     const { data, error } = await q;
     if (error || !data) return [];
     return data.map((row) => mapCategory(row as Record<string, unknown>));
-  } catch (err) {
-    console.warn('Could not load categories from Supabase:', err instanceof Error ? err.message : err);
-    return [];
-  }
-}
-
-export async function fetchProducts(): Promise<ProductRecord[]> {
-  if (!supabase) return [];
-  try {
-    const { data, error } = await supabase
-      .from('products')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(250);
-    if (error || !data) return [];
-    return data.map((row) => mapProduct(row as Record<string, unknown>));
-  } catch (err) {
-    console.warn('Could not load products from Supabase:', err instanceof Error ? err.message : err);
+  } catch {
     return [];
   }
 }
@@ -273,11 +336,12 @@ export async function createCategory(data: {
   const client = requireSupabase();
   const cleanName = data.name.trim().slice(0, 80);
   const slug = slugify(cleanName) || `category-${Date.now()}`;
-  const docId = `cat-${slug}-${Math.random().toString(36).slice(2, 6)}`.slice(0, 120);
+  const suffix = Math.random().toString(36).slice(2, 6);
+  const docId = `cat-${slug}-${suffix}`.slice(0, 120);
   const { error } = await client.from('categories').insert({
     id: docId,
     name: cleanName,
-    slug: `${slug}-${Math.random().toString(36).slice(2, 5)}`.slice(0, 90),
+    slug: `${slug}-${suffix}`.slice(0, 90),
     description: data.description.trim().slice(0, 400),
     image_url: (data.imageUrl || '').trim().slice(0, 500),
     sort_order: Number(data.sortOrder) || 0,
@@ -295,7 +359,7 @@ export async function updateCategory(
   const payload: Record<string, unknown> = {};
   if (data.name !== undefined) {
     payload.name = data.name.trim().slice(0, 80);
-    payload.slug = slugify(data.name) || 'category';
+    payload.slug = `${slugify(data.name) || 'category'}-${id.slice(-4)}`.slice(0, 90);
   }
   if (data.description !== undefined) payload.description = data.description.trim().slice(0, 400);
   if (data.imageUrl !== undefined) payload.image_url = data.imageUrl.trim().slice(0, 500);
@@ -311,6 +375,24 @@ export async function deleteCategory(id: string): Promise<void> {
   if (error) throw new Error(error.message);
 }
 
+// ----------------------------------------------------------------------------
+// Products
+// ----------------------------------------------------------------------------
+export async function fetchProducts(includeUnpublished = false): Promise<ProductRecord[]> {
+  if (!supabase) return [];
+  try {
+    let q = supabase.from('products').select('*').order('created_at', { ascending: false }).limit(300);
+    if (!includeUnpublished) {
+      q = q.eq('is_published', true).eq('status', 'published');
+    }
+    const { data, error } = await q;
+    if (error || !data) return [];
+    return data.map((row) => mapProduct(row as Record<string, unknown>));
+  } catch {
+    return [];
+  }
+}
+
 export async function saveProduct(
   product: Omit<ProductRecord, 'id' | 'slug' | 'createdAt' | 'updatedAt' | 'isStarterPreview'>,
   existingId?: string,
@@ -318,23 +400,35 @@ export async function saveProduct(
   const client = requireSupabase();
   const cleanName = product.name.trim().slice(0, 140);
   const baseSlug = slugify(cleanName) || `product-${Date.now()}`;
-  const docId = existingId || `prod-${baseSlug}-${Math.random().toString(36).slice(2, 6)}`.slice(0, 120);
-  const slug = existingId ? baseSlug : `${baseSlug}-${Math.random().toString(36).slice(2, 5)}`.slice(0, 150);
+  const suffix = Math.random().toString(36).slice(2, 6);
+  const docId = existingId || `prod-${baseSlug}-${suffix}`.slice(0, 120);
+  const slug = existingId ? `${baseSlug}-${existingId.slice(-4)}`.slice(0, 150) : `${baseSlug}-${suffix}`.slice(0, 150);
+
+  const publishStatus: ProductPublishStatus = product.status || (product.isPublished === false ? 'draft' : 'published');
+  const isPublished = publishStatus === 'published';
+  const stockQty = Math.max(0, Math.floor(Number(product.stock) || 0));
 
   const commonFields = {
     name: cleanName,
     slug,
+    sku: product.sku?.trim() || null,
     category_id: product.categoryId.trim() || null,
     category_name: product.categoryName.trim().slice(0, 80),
     description: product.description.trim().slice(0, 2500),
     price: Math.max(0, Number(product.price) || 0),
     compare_at_price: product.compareAtPrice ? Math.max(0, Number(product.compareAtPrice)) : 0,
-    stock: Math.max(0, Math.floor(Number(product.stock) || 0)),
-    in_stock: Boolean(product.inStock),
+    stock: stockQty,
+    low_stock_threshold: Math.max(0, Math.floor(Number(product.lowStockThreshold ?? 5))),
+    in_stock: stockQty > 0 && publishStatus === 'published' && product.inStock !== false,
+    is_published: isPublished,
+    status: publishStatus,
+    tags: (product.tags || []).filter(Boolean).slice(0, 15),
+    specifications: product.specifications || {},
     featured: Boolean(product.featured),
     best_seller: Boolean(product.bestSeller),
     new_arrival: Boolean(product.newArrival),
     images: product.images.filter(Boolean).slice(0, 8),
+    videos: (product.videos || []).filter(Boolean).slice(0, 6),
     model_url: (product.modelUrl || '').trim().slice(0, 600),
     model_format: product.modelFormat || 'procedural',
     procedural_type: product.proceduralType || 'lotus',
@@ -354,6 +448,28 @@ export async function saveProduct(
     if (error) throw new Error(error.message);
   }
   return docId;
+}
+
+export async function duplicateProduct(source: ProductRecord): Promise<string> {
+  return saveProduct({
+    ...source,
+    name: `${source.name} (Copy)`,
+    sku: source.sku ? `${source.sku}-COPY-${Math.random().toString(36).slice(2, 5).toUpperCase()}` : '',
+    isPublished: false,
+    status: 'draft',
+  });
+}
+
+export async function toggleProductPublished(id: string, publish: boolean): Promise<void> {
+  const client = requireSupabase();
+  const { error } = await client
+    .from('products')
+    .update({
+      is_published: publish,
+      status: publish ? 'published' : 'draft',
+    })
+    .eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 export async function deleteProduct(id: string): Promise<void> {
@@ -382,17 +498,22 @@ export async function seedStarterCatalog(): Promise<{ categoriesAdded: number; p
     id: prod.id,
     name: prod.name,
     slug: prod.slug,
+    sku: prod.id.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 28),
     category_id: prod.categoryId,
     category_name: prod.categoryName,
     description: prod.description,
     price: prod.price,
     compare_at_price: prod.compareAtPrice || 0,
     stock: prod.stock,
+    low_stock_threshold: 5,
     in_stock: prod.inStock,
+    is_published: true,
+    status: 'published',
     featured: prod.featured,
     best_seller: prod.bestSeller,
     new_arrival: prod.newArrival,
     images: prod.images,
+    videos: [],
     model_url: '',
     model_format: prod.modelFormat,
     procedural_type: prod.proceduralType || 'lotus',
@@ -413,6 +534,90 @@ export async function seedStarterCatalog(): Promise<{ categoriesAdded: number; p
     categoriesAdded: categoryRows.length,
     productsAdded: productRows.length,
   };
+}
+
+// ----------------------------------------------------------------------------
+// Live Inventory & Movements (Atomic RPC)
+// ----------------------------------------------------------------------------
+export async function fetchInventory(): Promise<InventoryRecord[]> {
+  const client = requireSupabase();
+  const { data, error } = await client.from('inventory').select('*').order('updated_at', { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => mapInventory(row as Record<string, unknown>));
+}
+
+export async function fetchInventoryMovements(limitCount = 100): Promise<InventoryMovementRecord[]> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('inventory_movements')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limitCount);
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => mapMovement(row as Record<string, unknown>));
+}
+
+export async function adjustProductInventory(input: {
+  productId: string;
+  delta: number;
+  reason: string;
+  movementType: 'restock' | 'manual_adjustment' | 'damage_loss';
+}): Promise<{ previousAvailable: number; newAvailable: number }> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('adjust_product_inventory', {
+    p_product_id: input.productId,
+    p_delta: Math.trunc(input.delta),
+    p_reason: input.reason.trim().slice(0, 400),
+    p_movement_type: input.movementType,
+  });
+  if (error) throw new Error(error.message);
+  const res = (data || {}) as { previous_available?: number; new_available?: number };
+  return {
+    previousAvailable: Number(res.previous_available ?? 0),
+    newAvailable: Number(res.new_available ?? 0),
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 3D Printer Inventory CRUD
+// ----------------------------------------------------------------------------
+export async function fetchPrinters(): Promise<PrinterRecord[]> {
+  const client = requireSupabase();
+  const { data, error } = await client.from('printer_inventory').select('*').order('created_at', { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => mapPrinter(row as Record<string, unknown>));
+}
+
+export async function savePrinter(
+  input: Omit<PrinterRecord, 'id' | 'createdAt' | 'updatedAt'>,
+  existingId?: string,
+): Promise<string> {
+  const client = requireSupabase();
+  const payload = {
+    name: input.name.trim().slice(0, 120),
+    model: input.model.trim().slice(0, 120),
+    serial_number: input.serialNumber?.trim() || null,
+    build_volume: (input.buildVolume || '').trim().slice(0, 80),
+    status: (input.status || 'Active') as PrinterStatus,
+    image_url: (input.imageUrl || '').trim().slice(0, 600),
+    last_service_date: input.lastServiceDate || null,
+    notes: (input.notes || '').trim().slice(0, 1000),
+  };
+
+  if (existingId) {
+    const { error } = await client.from('printer_inventory').update(payload).eq('id', existingId);
+    if (error) throw new Error(error.message);
+    return existingId;
+  }
+  const { data, error } = await client.from('printer_inventory').insert(payload).select('id').single();
+  if (error) throw new Error(error.message);
+  return String(data.id);
+}
+
+export async function deletePrinter(id: string): Promise<void> {
+  const client = requireSupabase();
+  const { error } = await client.from('printer_inventory').delete().eq('id', id);
+  if (error) throw new Error(error.message);
 }
 
 // ----------------------------------------------------------------------------
@@ -445,7 +650,6 @@ export async function submitOrderToDatabase(input: {
   const orderId = `ord-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const orderNumber = generateOrderNumber();
 
-  // Save atomically in PostgreSQL via create_order_with_items RPC when Supabase is configured
   if (supabase) {
     const orderPayload = {
       id: orderId,
@@ -486,7 +690,6 @@ export async function submitOrderToDatabase(input: {
     }
   }
 
-  // Trigger backend transactional email notification to amigos3dworld@gmail.com
   let emailStatus: EmailStatus = 'unconfigured';
   let emailMessage: string | undefined;
   try {
@@ -506,6 +709,8 @@ export async function submitOrderToDatabase(input: {
         items: input.items.map((item) => ({
           productName: item.productName,
           quantity: item.quantity,
+          unitPrice: item.unitPrice > 1 ? item.unitPrice : undefined,
+          lineTotal: item.unitPrice > 1 ? item.unitPrice * item.quantity : undefined,
           selectedSize: item.selectedSize,
           selectedColor: item.selectedColor,
           selectedMaterial: item.selectedMaterial,
@@ -562,9 +767,17 @@ export async function fetchOrderItems(orderId: string): Promise<OrderItemRecord[
   return (data || []).map((row) => mapOrderItem(row as Record<string, unknown>));
 }
 
-export async function updateOrderStatus(orderId: string, status: OrderStatus): Promise<void> {
+export async function updateOrderStatus(
+  orderId: string,
+  status: OrderStatus,
+  internalNotes?: string,
+): Promise<void> {
   const client = requireSupabase();
-  const { error } = await client.from('orders').update({ status }).eq('id', orderId);
+  const { error } = await client.rpc('update_order_status_atomic', {
+    p_order_id: orderId,
+    p_new_status: status,
+    p_internal_notes: internalNotes ?? null,
+  });
   if (error) throw new Error(error.message);
 }
 
@@ -632,87 +845,161 @@ export async function updateInquiryStatus(id: string, status: 'New' | 'Replied' 
 }
 
 // ----------------------------------------------------------------------------
-// Supabase Storage Uploads (Admin direct public bucket + Server-validated fallback)
+// Media Library & Supabase Storage Upload System (Images + WEBM Videos + 3D)
 // ----------------------------------------------------------------------------
-const ALLOWED_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'glb', 'gltf', 'stl']);
+const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp']);
+const VIDEO_EXTS = new Set(['webm']);
+const MODEL_EXTS = new Set(['glb', 'gltf', 'stl']);
 
-function validateClientFile(file: File): string {
+export function validateUploadFile(file: File): { ext: string; mediaType: 'image' | 'video' | 'model'; mimeType: string } {
   const ext = (file.name.split('.').pop() || '').toLowerCase();
-  if (!ALLOWED_EXTS.has(ext)) {
-    throw new Error('Unsupported file type. Allowed: JPG, PNG, WEBP, GLB, GLTF, STL.');
+  if (IMAGE_EXTS.has(ext)) {
+    if (file.size > 8 * 1024 * 1024) {
+      throw new Error('Images must be 8 MB or smaller.');
+    }
+    return {
+      ext,
+      mediaType: 'image',
+      mimeType: ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : `image/${ext}`,
+    };
   }
-  const isImage = ext === 'jpg' || ext === 'jpeg' || ext === 'png' || ext === 'webp';
-  const maxBytes = isImage ? 5 * 1024 * 1024 : 25 * 1024 * 1024;
-  if (file.size > maxBytes) {
-    throw new Error(isImage ? 'Images must be 5 MB or smaller.' : '3D model files must be 25 MB or smaller.');
+  if (VIDEO_EXTS.has(ext)) {
+    if (file.size > 50 * 1024 * 1024) {
+      throw new Error('WEBM videos must be 50 MB or smaller.');
+    }
+    return { ext, mediaType: 'video', mimeType: 'video/webm' };
   }
-  return ext;
+  if (MODEL_EXTS.has(ext)) {
+    if (file.size > 25 * 1024 * 1024) {
+      throw new Error('3D model files must be 25 MB or smaller.');
+    }
+    return {
+      ext,
+      mediaType: 'model',
+      mimeType: ext === 'glb' ? 'model/gltf-binary' : ext === 'gltf' ? 'model/gltf+json' : 'application/octet-stream',
+    };
+  }
+  throw new Error('Unsupported file type. Allowed: JPG, JPEG, PNG, WebP, WEBM, GLB, GLTF, STL.');
 }
 
-export async function uploadAdminAsset(file: File): Promise<{ url: string; format: string; size: number }> {
-  const ext = validateClientFile(file);
+export async function uploadMediaToBucket(
+  file: File,
+  bucket: StorageBucketName,
+  productId?: string | null,
+  onProgress?: (pct: number) => void,
+): Promise<{ url: string; format: string; size: number; objectPath: string; mediaType: 'image' | 'video' | 'model'; mediaRecord?: ProductMediaRecord }> {
+  const { ext, mediaType, mimeType } = validateUploadFile(file);
+  onProgress?.(15);
 
-  // Prefer direct Supabase Storage public bucket for verified admins (RLS-protected)
+  const objectPath = `${mediaType}s/${crypto.randomUUID()}.${ext}`;
+
+  // Prefer direct Supabase Storage upload under admin RLS
   if (supabase) {
-    const objectPath = `catalog/${crypto.randomUUID()}.${ext}`;
-    const contentType =
-      file.type ||
-      (ext === 'glb'
-        ? 'model/gltf-binary'
-        : ext === 'gltf'
-          ? 'model/gltf+json'
-          : ext === 'stl'
-            ? 'application/octet-stream'
-            : `image/${ext === 'jpg' ? 'jpeg' : ext}`);
-
-    const { error: uploadErr } = await supabase.storage
-      .from(PRODUCT_ASSETS_BUCKET)
-      .upload(objectPath, file, {
-        cacheControl: '86400',
-        contentType,
-        upsert: false,
-      });
+    onProgress?.(40);
+    const { error: uploadErr } = await supabase.storage.from(bucket).upload(objectPath, file, {
+      cacheControl: '86400',
+      contentType: mimeType,
+      upsert: false,
+    });
 
     if (!uploadErr) {
-      const { data: pubData } = supabase.storage.from(PRODUCT_ASSETS_BUCKET).getPublicUrl(objectPath);
+      onProgress?.(80);
+      const { data: pubData } = supabase.storage.from(bucket).getPublicUrl(objectPath);
       if (pubData?.publicUrl) {
-        return { url: pubData.publicUrl, format: ext, size: file.size };
+        let mediaRecord: ProductMediaRecord | undefined;
+        const { data: rowData } = await supabase
+          .from('product_media')
+          .insert({
+            product_id: productId || null,
+            bucket_id: bucket,
+            object_path: objectPath,
+            public_url: pubData.publicUrl,
+            media_type: mediaType,
+            mime_type: mimeType,
+            file_name: file.name.slice(0, 180),
+            file_size: file.size,
+            is_primary: false,
+            sort_order: 0,
+          })
+          .select('*')
+          .maybeSingle();
+
+        if (rowData) {
+          mediaRecord = mapMedia(rowData as Record<string, unknown>);
+        }
+
+        onProgress?.(100);
+        return {
+          url: pubData.publicUrl,
+          format: ext,
+          size: file.size,
+          objectPath,
+          mediaType,
+          mediaRecord,
+        };
       }
     }
   }
 
-  // Fallback to secure authenticated backend upload endpoint
+  // Fallback to authenticated server-side /api/upload endpoint (also validates magic bytes)
+  onProgress?.(55);
   const form = new FormData();
   form.append('file', file);
-  const resp = await authFetch('/api/upload', {
+  const resp = await authFetch(`/api/upload?bucket=${encodeURIComponent(bucket)}`, {
     method: 'POST',
     body: form,
   });
-  const parsed = await safeReadJson<{ url?: string; format?: string; size?: number; error?: string }>(
-    resp,
-    'Upload failed. Please try again.',
-  );
+  const parsed = await safeReadJson<{
+    url?: string;
+    format?: string;
+    size?: number;
+    path?: string;
+    error?: string;
+  }>(resp, 'Upload failed. Please try again.');
   if (!parsed.ok || !parsed.data) {
     throw new Error(parsed.rawError || 'Upload failed.');
   }
   if (!resp.ok || !parsed.data.url) {
     throw new Error(parsed.data.error || 'Upload failed.');
   }
+  onProgress?.(100);
   return {
     url: parsed.data.url,
     format: parsed.data.format || ext,
     size: parsed.data.size || file.size,
+    objectPath: parsed.data.path || objectPath,
+    mediaType,
   };
 }
 
-export async function deleteAdminAsset(objectPath: string): Promise<void> {
+export async function uploadAdminAsset(
+  file: File,
+  bucket: StorageBucketName = STORAGE_BUCKETS.productImages,
+): Promise<{ url: string; format: string; size: number }> {
+  const res = await uploadMediaToBucket(file, bucket);
+  return { url: res.url, format: res.format, size: res.size };
+}
+
+export async function fetchAllMedia(bucketFilter?: StorageBucketName | 'all'): Promise<ProductMediaRecord[]> {
   const client = requireSupabase();
-  const { error } = await client.storage.from(PRODUCT_ASSETS_BUCKET).remove([objectPath]);
+  let q = client.from('product_media').select('*').order('created_at', { ascending: false }).limit(200);
+  if (bucketFilter && bucketFilter !== 'all') {
+    q = q.eq('bucket_id', bucketFilter);
+  }
+  const { data, error } = await q;
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => mapMedia(row as Record<string, unknown>));
+}
+
+export async function deleteMediaItem(item: ProductMediaRecord): Promise<void> {
+  const client = requireSupabase();
+  await client.storage.from(item.bucketId).remove([item.objectPath]);
+  const { error } = await client.from('product_media').delete().eq('id', item.id);
   if (error) throw new Error(error.message);
 }
 
 export async function uploadCustomerReference(file: File): Promise<{ url: string; format: string; size: number }> {
-  const ext = validateClientFile(file);
+  const { ext } = validateUploadFile(file);
   const form = new FormData();
   form.append('file', file);
   const resp = await fetch('/api/upload/custom', {
@@ -737,7 +1024,7 @@ export async function uploadCustomerReference(file: File): Promise<{ url: string
 }
 
 // ----------------------------------------------------------------------------
-// Supabase Realtime Subscriptions (auto-cleanup returned unsubscribe)
+// Supabase Realtime Subscriptions
 // ----------------------------------------------------------------------------
 export function subscribeToCatalogChanges(onChange: () => void): () => void {
   if (!supabase) return () => {};
@@ -745,6 +1032,7 @@ export function subscribeToCatalogChanges(onChange: () => void): () => void {
     .channel('store-catalog-realtime')
     .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, onChange)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'product_media' }, onChange)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'site_config' }, onChange)
     .subscribe();
 
@@ -759,6 +1047,10 @@ export function subscribeToAdminChanges(onChange: () => void): () => void {
     .channel('admin-records-realtime')
     .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, onChange)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'inquiries' }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory' }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'printer_inventory' }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'product_media' }, onChange)
     .subscribe();
 
   return () => {

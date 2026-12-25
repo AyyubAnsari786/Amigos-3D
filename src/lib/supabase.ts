@@ -15,10 +15,21 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
     })
   : null;
 
-export const BOOTSTRAPPED_ADMIN_EMAILS = ['iamayyubansari@gmail.com', 'amigos3dworld@gmail.com'];
+/**
+ * STRICT SINGLE-ADMIN AUTHORIZATION
+ * Only this verified Google account may access the Admin Dashboard and admin APIs.
+ * Enforced simultaneously in PostgreSQL RLS (public.is_admin()), server JWT checks, and UI.
+ */
+export const AUTHORIZED_ADMIN_EMAIL = 'amigos3dworld@gmail.com';
 
-export const PRODUCT_ASSETS_BUCKET = 'product-assets';
-export const CUSTOM_REFERENCES_BUCKET = 'custom-references';
+export const STORAGE_BUCKETS = {
+  productImages: 'product-images',
+  productVideos: 'product-videos',
+  printerImages: 'printer-images',
+  inventoryMedia: 'inventory-media',
+  productAssets: 'product-assets',
+  customReferences: 'custom-references',
+} as const;
 
 export function requireSupabase(): SupabaseClient {
   if (!supabase) {
@@ -29,52 +40,22 @@ export function requireSupabase(): SupabaseClient {
   return supabase;
 }
 
+export function getOAuthRedirectUrl(path = '/admin'): string {
+  const origin = window.location.origin.replace(/\/$/, '');
+  return `${origin}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 export async function signInWithGoogle() {
   const client = requireSupabase();
   return client.auth.signInWithOAuth({
     provider: 'google',
     options: {
-      redirectTo: window.location.origin,
-      queryParams: { prompt: 'select_account' },
+      redirectTo: getOAuthRedirectUrl('/admin'),
+      queryParams: {
+        prompt: 'select_account',
+        access_type: 'offline',
+      },
     },
-  });
-}
-
-export async function signInWithEmail(email: string, password: string) {
-  const client = requireSupabase();
-  return client.auth.signInWithPassword({ email: email.trim(), password });
-}
-
-export async function signUpWithEmail(email: string, password: string, fullName?: string) {
-  const client = requireSupabase();
-  return client.auth.signUp({
-    email: email.trim(),
-    password,
-    options: {
-      emailRedirectTo: window.location.origin,
-      data: fullName ? { full_name: fullName.trim() } : undefined,
-    },
-  });
-}
-
-export async function requestPasswordReset(email: string) {
-  const client = requireSupabase();
-  return client.auth.resetPasswordForEmail(email.trim(), {
-    redirectTo: window.location.origin,
-  });
-}
-
-export async function updateUserPassword(newPassword: string) {
-  const client = requireSupabase();
-  return client.auth.updateUser({ password: newPassword });
-}
-
-export async function resendVerificationEmail(email: string) {
-  const client = requireSupabase();
-  return client.auth.resend({
-    type: 'signup',
-    email: email.trim(),
-    options: { emailRedirectTo: window.location.origin },
   });
 }
 
@@ -87,7 +68,7 @@ export async function getCurrentAccessToken(): Promise<string> {
   const client = requireSupabase();
   const { data, error } = await client.auth.getSession();
   if (error || !data.session?.access_token) {
-    throw new Error('Admin sign-in required.');
+    throw new Error('Your admin session has expired. Please sign in again with Google.');
   }
   return data.session.access_token;
 }
@@ -99,21 +80,24 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   return fetch(input, { ...init, headers });
 }
 
+export function isAuthorizedAdminEmail(email?: string | null): boolean {
+  return Boolean(email && email.trim().toLowerCase() === AUTHORIZED_ADMIN_EMAIL);
+}
+
 export async function isCurrentUserAdmin(user: User | null): Promise<boolean> {
   if (!user || !supabase) return false;
-  // Always confirm against database-enforced admins table (RLS allows reading own membership)
+  if (!user.email_confirmed_at || !isAuthorizedAdminEmail(user.email)) {
+    return false;
+  }
+  // Verify against database-enforced admins table (RLS ensures only authorized row is readable)
   const { data, error } = await supabase
     .from('admins')
-    .select('role')
+    .select('role, email')
     .eq('user_id', user.id)
     .maybeSingle();
 
-  if (!error && data) return true;
-
-  // Fallback check if trigger hasn't fired yet on a freshly confirmed owner email
-  const emailVerified = Boolean(user.email_confirmed_at);
-  const email = (user.email || '').trim().toLowerCase();
-  return emailVerified && BOOTSTRAPPED_ADMIN_EMAILS.includes(email);
+  if (error) return false;
+  return Boolean(data && isAuthorizedAdminEmail(data.email));
 }
 
 export async function testSupabaseConnection(): Promise<boolean> {
@@ -121,13 +105,23 @@ export async function testSupabaseConnection(): Promise<boolean> {
   try {
     const { error } = await supabase.from('site_config').select('id').eq('id', 'store').maybeSingle();
     if (error && error.message.toLowerCase().includes('fetch')) {
-      console.warn('Supabase appears unreachable:', error.message);
       return false;
     }
     return true;
   } catch {
     return false;
   }
+}
+
+export function computeStockStatus(
+  available: number,
+  threshold = 5,
+  isUnavailable = false,
+): 'In Stock' | 'Low Stock' | 'Out of Stock' | 'Unavailable' {
+  if (isUnavailable) return 'Unavailable';
+  if (available <= 0) return 'Out of Stock';
+  if (available <= threshold) return 'Low Stock';
+  return 'In Stock';
 }
 
 export function slugify(text: string): string {

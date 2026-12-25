@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { type User } from '@supabase/supabase-js';
-import { supabase, testSupabaseConnection, updateUserPassword } from './lib/supabase';
+import { supabase, testSupabaseConnection, computeStockStatus } from './lib/supabase';
 import { fetchCategories, fetchProducts, fetchSiteConfig, subscribeToCatalogChanges } from './lib/storeService';
 import { DEFAULT_CATEGORIES, DEFAULT_PRODUCTS, DEFAULT_SITE_CONFIG } from './data/catalog';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -38,8 +38,15 @@ function loadInitialCart(): CartItem[] {
   }
 }
 
+function getInitialRoute(): PageRoute {
+  if (typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '') === '/admin') {
+    return 'admin';
+  }
+  return 'home';
+}
+
 export default function App() {
-  const [route, setRoute] = useState<PageRoute>('home');
+  const [route, setRoute] = useState<PageRoute>(getInitialRoute);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
   const [selectedProduct, setSelectedProduct] = useState<ProductRecord | null>(null);
   const [confirmedOrder, setConfirmedOrder] = useState<ConfirmedOrderSummary | null>(null);
@@ -53,21 +60,19 @@ export default function App() {
 
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
-  const [recoveryOpen, setRecoveryOpen] = useState(false);
-  const [newPassword, setNewPassword] = useState('');
-  const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
 
   const refreshStoreData = useCallback(async () => {
     const [cfg, cats, prods] = await Promise.all([
       fetchSiteConfig(),
       fetchCategories(false),
-      fetchProducts(),
+      fetchProducts(false),
     ]);
     setConfig(cfg);
     if (cats.length > 0) setCategories(cats);
     if (prods.length > 0) {
       setProducts(prods);
       setDbHasProducts(true);
+      setSelectedProduct((prev) => (prev ? prods.find((p) => p.id === prev.id) || prev : null));
     } else {
       setDbHasProducts(false);
     }
@@ -91,13 +96,9 @@ export default function App() {
       setAuthReady(true);
     });
 
-    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
       setUser(session?.user ?? null);
       setAuthReady(true);
-      if (event === 'PASSWORD_RECOVERY') {
-        setRecoveryOpen(true);
-        setRecoveryMessage(null);
-      }
     });
 
     return () => {
@@ -106,21 +107,13 @@ export default function App() {
     };
   }, [refreshStoreData]);
 
-  const handlePasswordRecoverySubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setRecoveryMessage(null);
-    if (newPassword.length < 8) {
-      setRecoveryMessage('Password must be at least 8 characters.');
-      return;
-    }
-    const { error } = await updateUserPassword(newPassword);
-    if (error) {
-      setRecoveryMessage(error.message);
-      return;
-    }
-    setNewPassword('');
-    setRecoveryOpen(false);
-  };
+  useEffect(() => {
+    const handlePopState = () => {
+      setRoute(window.location.pathname.replace(/\/+$/, '') === '/admin' ? 'admin' : 'home');
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   useEffect(() => {
     try {
@@ -137,12 +130,19 @@ export default function App() {
       setSelectedCategoryId('all');
     }
     setRoute(nextRoute);
+    const targetPath = nextRoute === 'admin' ? '/admin' : '/';
+    if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
+      window.history.replaceState({}, '', targetPath);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleSelectProduct = (product: ProductRecord) => {
     setSelectedProduct(product);
     setRoute('product');
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.replaceState({}, '', '/');
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -168,6 +168,12 @@ export default function App() {
   };
 
   const handleQuickAdd = (product: ProductRecord) => {
+    const stockStatus = computeStockStatus(
+      product.stock,
+      product.lowStockThreshold ?? 5,
+      !product.inStock && product.stock > 0,
+    );
+    if (stockStatus === 'Out of Stock' || stockStatus === 'Unavailable') return;
     addItemToCart({
       productId: product.id,
       productName: product.name,
@@ -326,6 +332,7 @@ export default function App() {
               config={config}
               dbHasProducts={dbHasProducts}
               onRefreshStoreData={refreshStoreData}
+              onNavigateHome={() => navigate('home')}
             />
           )}
         </main>
@@ -351,44 +358,6 @@ export default function App() {
           }}
         />
 
-        {recoveryOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-            <form
-              onSubmit={handlePasswordRecoverySubmit}
-              className="w-full max-w-sm rounded-xl border border-white/15 bg-[#101017] p-6"
-            >
-              <h2 className="font-display text-xl font-semibold text-white">Set New Password</h2>
-              <p className="mt-1 text-xs text-zinc-400">
-                Enter a new password (at least 8 characters) to complete recovery.
-              </p>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="New password"
-                className="mt-4 w-full rounded-lg border border-white/12 bg-[#0b0b12] px-3 py-2.5 text-sm text-zinc-100 focus:border-[#d4af37]/60 focus:outline-none"
-              />
-              {recoveryMessage && <p className="mt-2 text-xs text-rose-400">{recoveryMessage}</p>}
-              <div className="mt-5 flex gap-2">
-                <button
-                  type="submit"
-                  className="flex-1 rounded-lg bg-[#d4af37] px-4 py-2 text-sm font-semibold text-[#0b0b10] hover:bg-[#f0d27a]"
-                >
-                  Update Password
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRecoveryOpen(false)}
-                  className="rounded-lg border border-white/15 px-4 py-2 text-sm text-zinc-300 hover:border-white/30"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          </div>
-        )}
       </div>
     </ErrorBoundary>
   );

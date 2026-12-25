@@ -14,9 +14,16 @@ dotenv.config();
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-const BOOTSTRAPPED_ADMIN_EMAILS = new Set(['iamayyubansari@gmail.com', 'amigos3dworld@gmail.com']);
+const AUTHORIZED_ADMIN_EMAIL = 'amigos3dworld@gmail.com';
 const DEFAULT_OWNER_EMAIL = 'amigos3dworld@gmail.com';
-const PRODUCT_ASSETS_BUCKET = 'product-assets';
+const PUBLIC_MEDIA_BUCKETS = new Set([
+  'product-images',
+  'product-videos',
+  'printer-images',
+  'inventory-media',
+  'product-assets',
+]);
+const PRODUCT_ASSETS_BUCKET = 'product-images';
 const CUSTOM_REFERENCES_BUCKET = 'custom-references';
 
 function getSupabaseAdmin(): SupabaseClient | null {
@@ -54,12 +61,13 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-const ALLOWED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.glb', '.gltf', '.stl']);
+const ALLOWED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.webm', '.glb', '.gltf', '.stl']);
 const MIME_BY_EXT: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
   '.webp': 'image/webp',
+  '.webm': 'video/webm',
   '.glb': 'model/gltf-binary',
   '.gltf': 'model/gltf+json',
   '.stl': 'application/octet-stream',
@@ -69,7 +77,7 @@ const storage = multer.memoryStorage();
 const upload = multer({
   storage,
   limits: {
-    fileSize: 25 * 1024 * 1024, // 25MB max for 3D models
+    fileSize: 50 * 1024 * 1024, // 50MB max for WEBM videos
   },
 });
 
@@ -78,7 +86,7 @@ function handleSingleUpload(req: express.Request, res: express.Response, next: e
     if (err instanceof multer.MulterError) {
       const msg =
         err.code === 'LIMIT_FILE_SIZE'
-          ? 'File is too large. Images up to 5 MB and 3D models up to 25 MB are supported.'
+          ? 'File is too large. Images up to 8 MB, 3D models up to 25 MB, and WEBM videos up to 50 MB are supported.'
           : err.message || 'Upload error.';
       res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: msg });
       return;
@@ -151,6 +159,10 @@ function validateFileBufferHeader(ext: string, buf: Buffer): boolean {
   if (ext === '.webp') {
     return buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
   }
+  if (ext === '.webm') {
+    // EBML header magic bytes for Matroska / WebM: 0x1A 0x45 0xDF 0xA3
+    return buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+  }
   if (ext === '.glb') {
     return buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'glTF';
   }
@@ -198,20 +210,10 @@ async function requireAdmin(req: express.Request, res: express.Response, next: e
     }
 
     const normalized = user.email.trim().toLowerCase();
-    const configuredAdmin = (process.env.ADMIN_EMAIL || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
-    let authorized = BOOTSTRAPPED_ADMIN_EMAILS.has(normalized) || (Boolean(configuredAdmin) && normalized === configuredAdmin);
+    const authorized = normalized === AUTHORIZED_ADMIN_EMAIL;
 
     if (!authorized) {
-      const { data: adminRow } = await client
-        .from('admins')
-        .select('role')
-        .eq('user_id', user.id)
-        .maybeSingle();
-      authorized = Boolean(adminRow);
-    }
-
-    if (!authorized) {
-      res.status(403).json({ error: 'Admin privileges required.' });
+      res.status(403).json({ error: 'Only the authorized studio account may access admin endpoints.' });
       return;
     }
 
@@ -225,15 +227,23 @@ async function saveValidatedUpload(
   file: Express.Multer.File,
   isPrivate: boolean,
   prefix: string,
-): Promise<{ url: string; format: string; size: number; path?: string }> {
+  requestedBucket?: string,
+): Promise<{ url: string; format: string; size: number; path?: string; bucket?: string }> {
   const ext = path.extname(file.originalname || '').toLowerCase();
   if (!ALLOWED_EXTENSIONS.has(ext)) {
-    throw new Error('Unsupported file type. Allowed: JPG, PNG, WEBP, GLB, GLTF, STL.');
+    throw new Error('Unsupported file type. Allowed: JPG, JPEG, PNG, WEBP, WEBM, GLB, GLTF, STL.');
   }
   const isImage = ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.webp';
-  const maxBytes = isImage ? 5 * 1024 * 1024 : 25 * 1024 * 1024;
+  const isVideo = ext === '.webm';
+  const maxBytes = isImage ? 8 * 1024 * 1024 : isVideo ? 50 * 1024 * 1024 : 25 * 1024 * 1024;
   if (file.size > maxBytes) {
-    throw new Error(isImage ? 'Images must be 5 MB or smaller.' : '3D model files must be 25 MB or smaller.');
+    throw new Error(
+      isImage
+        ? 'Images must be 8 MB or smaller.'
+        : isVideo
+          ? 'WEBM videos must be 50 MB or smaller.'
+          : '3D model files must be 25 MB or smaller.',
+    );
   }
   if (!validateFileBufferHeader(ext, file.buffer)) {
     throw new Error('File contents do not match the declared file extension.');
@@ -243,10 +253,18 @@ async function saveValidatedUpload(
   const mimeType = MIME_BY_EXT[ext] || 'application/octet-stream';
   const sbAdmin = getSupabaseAdmin();
 
+  const resolvedBucket = isPrivate
+    ? CUSTOM_REFERENCES_BUCKET
+    : requestedBucket && PUBLIC_MEDIA_BUCKETS.has(requestedBucket)
+      ? requestedBucket
+      : isVideo
+        ? 'product-videos'
+        : PRODUCT_ASSETS_BUCKET;
+
   if (sbAdmin) {
-    const bucket = isPrivate ? CUSTOM_REFERENCES_BUCKET : PRODUCT_ASSETS_BUCKET;
-    const objectPath = `${isPrivate ? 'references' : 'catalog'}/${safeName}`;
-    const { error: uploadErr } = await sbAdmin.storage.from(bucket).upload(objectPath, file.buffer, {
+    const folder = isPrivate ? 'references' : isVideo ? 'videos' : isImage ? 'images' : 'models';
+    const objectPath = `${folder}/${safeName}`;
+    const { error: uploadErr } = await sbAdmin.storage.from(resolvedBucket).upload(objectPath, file.buffer, {
       contentType: mimeType,
       cacheControl: '86400',
       upsert: false,
@@ -258,16 +276,16 @@ async function saveValidatedUpload(
     if (isPrivate) {
       // Private files receive a 7-day signed URL instead of exposing the bucket publicly
       const { data: signedData, error: signErr } = await sbAdmin.storage
-        .from(bucket)
+        .from(resolvedBucket)
         .createSignedUrl(objectPath, 60 * 60 * 24 * 7);
       if (signErr || !signedData?.signedUrl) {
         throw new Error('Uploaded file securely, but failed to generate signed preview link.');
       }
-      return { url: signedData.signedUrl, format: ext.replace('.', ''), size: file.size, path: objectPath };
+      return { url: signedData.signedUrl, format: ext.replace('.', ''), size: file.size, path: objectPath, bucket: resolvedBucket };
     }
 
-    const { data: pubData } = sbAdmin.storage.from(bucket).getPublicUrl(objectPath);
-    return { url: pubData.publicUrl, format: ext.replace('.', ''), size: file.size, path: objectPath };
+    const { data: pubData } = sbAdmin.storage.from(resolvedBucket).getPublicUrl(objectPath);
+    return { url: pubData.publicUrl, format: ext.replace('.', ''), size: file.size, path: objectPath, bucket: resolvedBucket };
   }
 
   // Local Express fallback strictly confined to ./uploads (for preview before Supabase keys are set)
@@ -280,13 +298,14 @@ async function saveValidatedUpload(
     url: `/uploads/${safeName}`,
     format: ext.replace('.', ''),
     size: file.size,
+    bucket: resolvedBucket,
   };
 }
 
 // Serve local preview uploads safely with strict filename regex & path confinement
 app.get('/uploads/:filename', (req, res) => {
   const filename = req.params.filename || '';
-  if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|glb|gltf|stl)$/.test(filename)) {
+  if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|webm|glb|gltf|stl)$/.test(filename)) {
     res.status(400).json({ error: 'Invalid file name.' });
     return;
   }
@@ -312,14 +331,15 @@ app.get('/api/status', (_req, res) => {
   });
 });
 
-// Admin file upload (product images + GLB/GLTF/STL 3D models -> public product-assets bucket)
+// Admin file upload (product images, WEBM videos, printer/inventory media, GLB/GLTF/STL models)
 app.post('/api/upload', requireAdmin, handleSingleUpload, async (req, res) => {
   try {
     if (!req.file) {
       res.status(400).json({ error: 'No file uploaded.' });
       return;
     }
-    const result = await saveValidatedUpload(req.file, false, 'asset-');
+    const bucketParam = typeof req.query.bucket === 'string' ? req.query.bucket.trim() : undefined;
+    const result = await saveValidatedUpload(req.file, false, 'asset-', bucketParam);
     res.status(201).json(result);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
@@ -406,6 +426,12 @@ app.post('/api/orders/notify', async (req, res) => {
   }
 
   const totalItems = order.items.reduce((sum, i) => sum + i.quantity, 0);
+  const computedTotal = order.items.reduce((sum, i) => {
+    const unit = Number(i.unitPrice || 0);
+    const line = Number(i.lineTotal || unit * i.quantity);
+    return sum + (line > 1 ? line : 0);
+  }, 0);
+  const showPriceColumn = computedTotal > 0;
   const baseUrl = (process.env.APP_URL || '').replace(/\/$/, '');
 
   const itemRows = order.items
@@ -422,6 +448,10 @@ app.post('/api/orders/notify', async (req, res) => {
       const refHtml = fullRef
         ? `<div style="font-size:12px;margin-top:4px;"><a href="${escapeHtml(fullRef)}" style="color:#6d28d9;">View Attached Reference File</a></div>`
         : '';
+      const lineTotal = Number(item.lineTotal || (item.unitPrice || 0) * item.quantity);
+      const priceCell = showPriceColumn
+        ? `<td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;text-align:right;white-space:nowrap;">${lineTotal > 1 ? `₹${lineTotal.toLocaleString('en-IN')}` : '—'}</td>`
+        : '';
       return `
         <tr>
           <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;">
@@ -431,6 +461,7 @@ app.post('/api/orders/notify', async (req, res) => {
             ${refHtml}
           </td>
           <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;text-align:center;">${item.quantity}</td>
+          ${priceCell}
         </tr>`;
     })
     .join('');
@@ -455,10 +486,12 @@ app.post('/api/orders/notify', async (req, res) => {
             <tr style="background:#f9fafb;text-align:left;">
               <th style="padding:8px;border-bottom:1px solid #d1d5db;">Product &amp; Specifications</th>
               <th style="padding:8px;border-bottom:1px solid #d1d5db;text-align:center;">Qty</th>
+              ${showPriceColumn ? '<th style="padding:8px;border-bottom:1px solid #d1d5db;text-align:right;">Total</th>' : ''}
             </tr>
           </thead>
           <tbody>${itemRows}</tbody>
         </table>
+        ${showPriceColumn ? `<p style="margin:12px 0 0;text-align:right;font-size:15px;"><strong>Order Total: ₹${computedTotal.toLocaleString('en-IN')}</strong></p>` : ''}
       </div>
     </div>
   `;

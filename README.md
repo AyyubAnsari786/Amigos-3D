@@ -22,13 +22,14 @@ Copy `.env.example` to `.env` locally (never commit `.env`), and add the same va
 ## Supabase Setup Steps
 
 1. Create a new Supabase project.
-2. Run both SQL migrations inside `supabase/migrations/` in the Supabase **SQL Editor** (or via `supabase db push`):
-   - `20261225000000_initial_schema.sql` (tables, constraints, indexes, triggers, `create_order_with_items` RPC, full RLS policies, `product-assets` public bucket, `custom-references` private bucket, and Realtime publication)
+2. Run all three SQL migrations inside `supabase/migrations/` in order in the Supabase **SQL Editor** (or via `supabase db push`):
+   - `20261225000000_initial_schema.sql` (base tables, constraints, indexes, triggers, `create_order_with_items` RPC, RLS policies, `product-assets` and `custom-references` buckets)
    - `20261225000100_seed_store_config.sql` (initial storefront config with `amigos3dworld@gmail.com`, Instagram, and Yemmiganur, Andhra Pradesh, India)
-3. Enable **Google OAuth** (optional) and **Email/Password** in **Supabase Dashboard → Authentication → Providers**.
-4. Set your Vercel domain as the **Site URL** and **Redirect URL** under **Authentication → URL Configuration**.
-5. Sign up / sign in with `amigos3dworld@gmail.com` or `iamayyubansari@gmail.com` and verify your email—the database trigger automatically grants `owner` access in `public.admins`.
-6. Click **Seed 21 Categories & Products** in the Admin Dashboard to populate the starter catalog (or migrate exported Firestore records using `scripts/migrate-firestore-to-supabase.ts`).
+   - `20261225010000_live_inventory_media_upgrade.sql` (locks admin access strictly to `amigos3dworld@gmail.com`, adds `product_media`, `printer_inventory`, `inventory`, `inventory_movements`, atomic RPCs `adjust_product_inventory` and `update_order_status_atomic`, creates `product-images`, `product-videos`, `printer-images`, `inventory-media` buckets, and enables Realtime)
+3. Enable **Google OAuth** in **Supabase Dashboard → Authentication → Providers → Google** (add your Google Cloud OAuth Client ID and Secret).
+4. Under **Authentication → URL Configuration**, set your production Vercel domain as **Site URL** and add both `https://your-site.vercel.app/admin` and `http://localhost:3000/admin` to **Redirect URLs**.
+5. Sign in at `/admin` using **Google OAuth** with `amigos3dworld@gmail.com`. All other accounts are blocked by UI, API JWT checks, and PostgreSQL RLS (`public.is_admin()`).
+6. Click **Seed Starter Catalog** in the Admin Dashboard to populate the starter catalog (or migrate exported Firestore records using `scripts/migrate-firestore-to-supabase.ts`).
 
 ## Migrating Existing Firestore Data
 
@@ -37,8 +38,7 @@ Copy `.env.example` to `.env` locally (never commit `.env`), and add the same va
    ```bash
    SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... npx tsx scripts/migrate-firestore-to-supabase.ts ./firestore-export.json
    ```
-3. For user accounts, send secure password-reset / invite emails through Supabase Auth instead of exporting password hashes.
-4. Upload any legacy files to `product-assets` (public) or `custom-references` (private) in Supabase Storage.
+3. Upload media files via the Admin Dashboard **Media Library** into `product-images`, `product-videos` (WEBM), `printer-images`, or `inventory-media`.
 
 ## Local Development
 

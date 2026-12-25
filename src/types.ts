@@ -13,14 +13,31 @@ export type ProceduralSculptureType =
   | 'keychain';
 
 export type OrderStatus =
+  | 'New'
   | 'Pending'
+  | 'Pending Confirmation'
   | 'Confirmed'
   | 'Processing'
+  | 'Ready'
   | 'Shipped'
   | 'Delivered'
+  | 'Completed'
   | 'Cancelled';
 
 export type EmailStatus = 'pending' | 'sent' | 'unconfigured' | 'failed';
+
+export type ProductPublishStatus = 'draft' | 'published' | 'archived';
+
+export type StockStatusLabel = 'In Stock' | 'Low Stock' | 'Out of Stock' | 'Unavailable';
+
+export type PrinterStatus = 'Active' | 'Printing' | 'Maintenance' | 'Offline';
+
+export type StorageBucketName =
+  | 'product-images'
+  | 'product-videos'
+  | 'printer-images'
+  | 'inventory-media'
+  | 'product-assets';
 
 export interface CategoryRecord {
   id: string;
@@ -38,17 +55,25 @@ export interface ProductRecord {
   id: string;
   name: string;
   slug: string;
+  sku?: string;
   categoryId: string;
   categoryName: string;
   description: string;
   price: number;
   compareAtPrice?: number;
   stock: number;
+  reservedStock?: number;
+  lowStockThreshold?: number;
   inStock: boolean;
+  isPublished?: boolean;
+  status?: ProductPublishStatus;
+  tags?: string[];
+  specifications?: Record<string, string>;
   featured: boolean;
   bestSeller: boolean;
   newArrival: boolean;
   images: string[];
+  videos?: string[];
   modelUrl?: string;
   modelFormat: ModelFormat;
   proceduralType?: ProceduralSculptureType;
@@ -61,6 +86,64 @@ export interface ProductRecord {
   isStarterPreview?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface ProductMediaRecord {
+  id: string;
+  productId?: string | null;
+  bucketId: StorageBucketName;
+  objectPath: string;
+  publicUrl: string;
+  mediaType: 'image' | 'video' | 'model';
+  mimeType: string;
+  fileName: string;
+  fileSize: number;
+  isPrimary: boolean;
+  sortOrder: number;
+  createdAt?: unknown;
+}
+
+export interface PrinterRecord {
+  id: string;
+  name: string;
+  model: string;
+  serialNumber?: string;
+  buildVolume?: string;
+  status: PrinterStatus;
+  imageUrl?: string;
+  lastServiceDate?: string;
+  notes?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface InventoryRecord {
+  productId: string;
+  totalQuantity: number;
+  availableQuantity: number;
+  reservedQuantity: number;
+  minThreshold: number;
+  stockStatus: StockStatusLabel;
+  updatedAt?: string;
+}
+
+export interface InventoryMovementRecord {
+  id: string;
+  productId: string;
+  productName?: string;
+  changeAmount: number;
+  previousAvailable: number;
+  newAvailable: number;
+  movementType:
+    | 'restock'
+    | 'manual_adjustment'
+    | 'order_reserved'
+    | 'order_confirmed'
+    | 'order_cancelled'
+    | 'damage_loss';
+  reason: string;
+  orderId?: string | null;
+  createdAt?: string;
 }
 
 export interface CartItem {
@@ -88,6 +171,8 @@ export interface OrderRecord {
   state: string;
   pinCode: string;
   orderNotes?: string;
+  internalNotes?: string;
+  inventoryDeducted?: boolean;
   subtotal: number;
   shippingFee: number;
   totalAmount: number;

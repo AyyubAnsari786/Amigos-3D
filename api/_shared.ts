@@ -4,9 +4,16 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import multer from 'multer';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-export const BOOTSTRAPPED_ADMIN_EMAILS = new Set(['iamayyubansari@gmail.com', 'amigos3dworld@gmail.com']);
+export const AUTHORIZED_ADMIN_EMAIL = 'amigos3dworld@gmail.com';
 export const DEFAULT_OWNER_EMAIL = 'amigos3dworld@gmail.com';
-export const PRODUCT_ASSETS_BUCKET = 'product-assets';
+export const PUBLIC_MEDIA_BUCKETS = new Set([
+  'product-images',
+  'product-videos',
+  'printer-images',
+  'inventory-media',
+  'product-assets',
+]);
+export const PRODUCT_ASSETS_BUCKET = 'product-images';
 export const CUSTOM_REFERENCES_BUCKET = 'custom-references';
 
 export interface VercelLikeRequest extends IncomingMessage {
@@ -105,12 +112,13 @@ export async function readJsonBody(req: VercelLikeRequest): Promise<unknown> {
   return raw ? JSON.parse(raw) : {};
 }
 
-const ALLOWED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.glb', '.gltf', '.stl']);
+const ALLOWED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.webm', '.glb', '.gltf', '.stl']);
 const MIME_BY_EXT: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
   '.webp': 'image/webp',
+  '.webm': 'video/webm',
   '.glb': 'model/gltf-binary',
   '.gltf': 'model/gltf+json',
   '.stl': 'application/octet-stream',
@@ -125,6 +133,10 @@ function validateHeader(ext: string, buf: Buffer): boolean {
   }
   if (ext === '.webp') {
     return buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  }
+  if (ext === '.webm') {
+    // EBML header magic bytes for Matroska / WebM: 0x1A 0x45 0xDF 0xA3
+    return buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
   }
   if (ext === '.glb') {
     return buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'glTF';
@@ -142,7 +154,7 @@ function validateHeader(ext: string, buf: Buffer): boolean {
 const uploadMiddleware = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 25 * 1024 * 1024,
+    fileSize: 50 * 1024 * 1024,
   },
 }).single('file');
 
@@ -151,7 +163,7 @@ export function parseMultipartFile(req: VercelLikeRequest): Promise<Express.Mult
     uploadMiddleware(req as unknown as Parameters<typeof uploadMiddleware>[0], {} as Parameters<typeof uploadMiddleware>[1], (err: unknown) => {
       if (err instanceof multer.MulterError) {
         if (err.code === 'LIMIT_FILE_SIZE') {
-          reject(new Error('File is too large. Images up to 5 MB and 3D models up to 25 MB are supported.'));
+          reject(new Error('File is too large. Images up to 8 MB, 3D models up to 25 MB, and WEBM videos up to 50 MB are supported.'));
         } else {
           reject(new Error(err.message || 'Upload error.'));
         }
@@ -174,15 +186,23 @@ export async function uploadToSupabaseStorage(
   file: Express.Multer.File,
   isPrivate: boolean,
   prefix: string,
-): Promise<{ url: string; format: string; size: number; path: string }> {
+  requestedBucket?: string,
+): Promise<{ url: string; format: string; size: number; path: string; bucket: string }> {
   const ext = path.extname(file.originalname || '').toLowerCase();
   if (!ALLOWED_EXTENSIONS.has(ext)) {
-    throw new Error('Unsupported file type. Allowed: JPG, PNG, WEBP, GLB, GLTF, STL.');
+    throw new Error('Unsupported file type. Allowed: JPG, JPEG, PNG, WEBP, WEBM, GLB, GLTF, STL.');
   }
   const isImage = ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.webp';
-  const maxBytes = isImage ? 5 * 1024 * 1024 : 25 * 1024 * 1024;
+  const isVideo = ext === '.webm';
+  const maxBytes = isImage ? 8 * 1024 * 1024 : isVideo ? 50 * 1024 * 1024 : 25 * 1024 * 1024;
   if (file.size > maxBytes) {
-    throw new Error(isImage ? 'Images must be 5 MB or smaller.' : '3D model files must be 25 MB or smaller.');
+    throw new Error(
+      isImage
+        ? 'Images must be 8 MB or smaller.'
+        : isVideo
+          ? 'WEBM videos must be 50 MB or smaller.'
+          : '3D model files must be 25 MB or smaller.',
+    );
   }
   if (!validateHeader(ext, file.buffer)) {
     throw new Error('File contents do not match the declared file extension.');
@@ -195,9 +215,16 @@ export async function uploadToSupabaseStorage(
     );
   }
 
-  const bucket = isPrivate ? CUSTOM_REFERENCES_BUCKET : PRODUCT_ASSETS_BUCKET;
+  const bucket = isPrivate
+    ? CUSTOM_REFERENCES_BUCKET
+    : requestedBucket && PUBLIC_MEDIA_BUCKETS.has(requestedBucket)
+      ? requestedBucket
+      : isVideo
+        ? 'product-videos'
+        : PRODUCT_ASSETS_BUCKET;
   const safeName = `${prefix}${crypto.randomUUID()}${ext}`;
-  const objectPath = `${isPrivate ? 'references' : 'catalog'}/${safeName}`;
+  const folder = isPrivate ? 'references' : isVideo ? 'videos' : isImage ? 'images' : 'models';
+  const objectPath = `${folder}/${safeName}`;
   const mimeType = MIME_BY_EXT[ext] || 'application/octet-stream';
 
   const { error: uploadErr } = await sbAdmin.storage.from(bucket).upload(objectPath, file.buffer, {
@@ -216,11 +243,11 @@ export async function uploadToSupabaseStorage(
     if (signErr || !signedData?.signedUrl) {
       throw new Error('File uploaded, but signed URL generation failed.');
     }
-    return { url: signedData.signedUrl, format: ext.replace('.', ''), size: file.size, path: objectPath };
+    return { url: signedData.signedUrl, format: ext.replace('.', ''), size: file.size, path: objectPath, bucket };
   }
 
   const { data: pubData } = sbAdmin.storage.from(bucket).getPublicUrl(objectPath);
-  return { url: pubData.publicUrl, format: ext.replace('.', ''), size: file.size, path: objectPath };
+  return { url: pubData.publicUrl, format: ext.replace('.', ''), size: file.size, path: objectPath, bucket };
 }
 
 export async function verifyAdminRequest(req: VercelLikeRequest): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
@@ -248,18 +275,8 @@ export async function verifyAdminRequest(req: VercelLikeRequest): Promise<{ ok: 
       return { ok: false, status: 403, error: 'Verified email required.' };
     }
     const normalized = data.user.email.trim().toLowerCase();
-    const configuredAdmin = (process.env.ADMIN_EMAIL || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
-    let authorized = BOOTSTRAPPED_ADMIN_EMAILS.has(normalized) || normalized === configuredAdmin;
-    if (!authorized) {
-      const { data: adminRow } = await sbAdmin
-        .from('admins')
-        .select('role')
-        .eq('user_id', data.user.id)
-        .maybeSingle();
-      authorized = Boolean(adminRow);
-    }
-    if (!authorized) {
-      return { ok: false, status: 403, error: 'Admin privileges required.' };
+    if (normalized !== AUTHORIZED_ADMIN_EMAIL) {
+      return { ok: false, status: 403, error: 'Only the authorized studio account may access admin endpoints.' };
     }
     return { ok: true };
   } catch {
