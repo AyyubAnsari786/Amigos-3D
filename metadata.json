@@ -1,0 +1,6 @@
+{
+  "name": "Amigos 3D Printing World",
+  "description": "Custom 3D printed idols, sculptures, lithophanes, miniatures, architectural models, and personalized gifts with interactive 3D previews.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
